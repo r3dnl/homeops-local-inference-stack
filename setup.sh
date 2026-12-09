@@ -2,7 +2,10 @@
 # setup.sh — download the Qwen3.8-27B assets (tokenizer files + the NInfer
 # engine artifact) into ./models/. The Flash-Next model for the infernix
 # engine is a separate one-time manual download (see .env.example); this
-# script never fetches it.
+# script never fetches it. When
+# BASALT_MODELS is set (see .env.example), the selected .basalt packs are
+# additionally downloaded into ./models/ and basalt/basalt_config.json is
+# (re)generated for the router service.
 set -euo pipefail
 
 # Requirements: Docker + the NVIDIA Container Toolkit
@@ -41,6 +44,33 @@ MODEL_REVISION="${MODEL_REVISION:-0cc27958cefbbe231782ec8511de8c4eb5233348}"
 NINFER_ARTIFACT_REPO="${NINFER_ARTIFACT_REPO:-neroued/Qwen3.8-27B-nvfp4-NInfer}"
 NINFER_ARTIFACT="${NINFER_ARTIFACT:-qwen3_8_27b_nvfp4.ninfer}"
 NINFER_REVISION="${NINFER_REVISION:-a107ba1b5b0609d9ca90d5ed61439f5f5cc7d64d}"
+# Basalt (router engine, COMPOSE_PROFILES=basalt): BASALT_MODELS is a
+# space-separated id list (menu + sizes in .env.example). Empty/unset =
+# basalt untouched (the ninfer-only default; switch.sh then fails fast).
+# Packs track the LATEST HF revision — hf download skips files already
+# present, so re-runs are cheap. No pin (no per-repo revision key per
+# pack); for a pinned re-run record `sha256sum models/*.basalt`.
+BASALT_MODELS="${BASALT_MODELS:-}"
+# id -> "repo packfile alias kv [ssd]". kv is per entry on purpose: the
+# allowed dtypes differ per architecture and a value a model refuses stops
+# the whole server at boot. `ssd` adds "stall-seconds": 120 — the default
+# 60 s stall watchdog is too tight for packs whose prompt layers read
+# experts from the SSD tier (basalt issue #1076). hy4 uses the COMMUNITY
+# Q4_K/Q3_K hybrid pack (139.7 GiB disk / 71 GiB RAM): the official
+# 147.8 GiB pack wants 128 GB of RAM ("96 GB tight"), so on a 96 GB host
+# the hybrid is the safe variant — swap the repo/pack line to use it.
+basalt_pack() {
+  case "$1" in
+    qwen3.8-27b)        echo "jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt qwen3.8-27b int8" ;;
+    qwen4-35b-a3b)      echo "jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt qwen4-35b-a3b int8" ;;
+    inkling-2-mini)     echo "jesdga/Inkling-2-Mini-Basalt Inkling-2-Mini-NVFP4-MX8.basalt inkling-2-mini int8" ;;
+    qwen3.6-35b-a3b)    echo "jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt qwen3.6-35b-a3b int8" ;;
+    gemma-4-26b-a4b)    echo "jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt gemma-4-26b-a4b fp8" ;;
+    qwen3.8-flash-next) echo "jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt qwen3.8-flash-next int8 ssd" ;;
+    hy4-flash)          echo "florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt Hy4-flash-Hybrid-25L-Q4_K-16L-Q3_K.basalt hy4-flash fp8 ssd" ;;
+    *) return 1 ;;
+  esac
+}
 VENV_DIR="${ROOT_DIR}/.venv_download"
 
 mkdir -p "${MODEL_DIR}"
@@ -137,6 +167,56 @@ HF_XET_HIGH_PERFORMANCE=1 hf download \
   "${NINFER_ARTIFACT}" \
   ${NINFER_REV_ARGS[@]+"${NINFER_REV_ARGS[@]}"} \
   --local-dir "${MODEL_DIR}"
+
+# --- Basalt packs + router config (only when BASALT_MODELS is set) ---
+if [ -n "${BASALT_MODELS}" ]; then
+  ENTRIES=()
+  for bid in ${BASALT_MODELS}; do
+    spec="$(basalt_pack "${bid}")" || {
+      echo "BASALT_MODELS: unknown id '${bid}' — known: qwen3.8-27b qwen4-35b-a3b inkling-2-mini qwen3.6-35b-a3b gemma-4-26b-a4b qwen3.8-flash-next hy4-flash (sizes/RAM needs: .env.example)" >&2
+      exit 1
+    }
+    # shellcheck disable=SC2086  # word-split the fixed 4-5 field table row
+    set -- ${spec}
+    brepo="$1"; bpack="$2"; bal="$3"; bkv="$4"; bextra="${5:-}"
+    echo "About to download the Basalt pack ${bpack} from ${brepo}:"
+    echo "hf download ${brepo} ${bpack} --local-dir ${MODEL_DIR}"
+    HF_XET_HIGH_PERFORMANCE=1 hf download \
+      "${brepo}" \
+      "${bpack}" \
+      --local-dir "${MODEL_DIR}"
+    tail=""
+    [ "${bextra}" = "ssd" ] && tail=", \"stall-seconds\": 120"
+    ENTRIES+=("{\"model\": \"/models/${bpack}\", \"alias\": \"${bal}\", \"kv\": \"${bkv}\"${tail}}")
+  done
+  mkdir -p "${ROOT_DIR}/basalt"
+  # Engine-level block only carries flags EVERY model has (a flag a model
+  # lacks is left out for it with a start-line note; a VALUE a model
+  # refuses would stop the server, which is why kv stays per entry).
+  # max-context 262144 = the stack's full-context profile; max-running 8 =
+  # the shared lane pool (NInfer's C=8 parity); ram-reserve-mib 8192 keeps
+  # the desktop-host reserve (the infernix lesson — do not cut); vision
+  # dynamic = image/video on the packs that ship a vision encoder, left
+  # out for the others by the router itself.
+  {
+    printf '{\n  "version": 2,\n'
+    # conversation-cache-disk-mib: conversations of >= 8192 tokens are written to
+    # disk when a model swap or restart evicts them, and a returning prompt reads
+    # them back instead of re-prefilling. Without it the router's one-model-in-VRAM
+    # design punishes multi-model use. Budget lands under ./basalt (the /data bind
+    # mount) on the deck's NVMe; the 4 GiB-free floor and LRU cap are the engine's.
+    printf '  "engine": { "max-context": 262144, "max-running": 8, "ram-reserve-mib": 8192, "vision": "dynamic", "conversation-cache-disk-mib": 20480 },\n'
+    printf '  "models": [\n'
+    bfirst=1
+    for entry in "${ENTRIES[@]}"; do
+      [ "${bfirst}" -eq 1 ] && bfirst=0 || printf ',\n'
+      printf '    %s' "${entry}"
+    done
+    printf '\n  ]\n}\n'
+  } > "${ROOT_DIR}/basalt/basalt_config.json"
+  echo "Wrote ${ROOT_DIR}/basalt/basalt_config.json (models: ${BASALT_MODELS})"
+  echo "Router note: one model in VRAM at a time — the request's model field loads it on demand; a swap evicts the previous model, but conversations >= 8K tokens survive via the disk conversation cache (20 GiB budget under ./basalt)."
+fi
 
 # Deactivate the virtual environment
 deactivate

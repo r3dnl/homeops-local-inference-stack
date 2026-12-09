@@ -2,9 +2,13 @@
 # switch.sh — switch the engine serving the OpenAI-compatible endpoint on
 # host port 8020: `ninfer` (Qwen3.8-27B NVFP4, default), `infernix`
 # (Qwen3.8-Flash-Next, a 125B MoE served from system RAM + SSD overflow),
-# or hand the box over to PolyStrata (github.com/VecSzn/PolyStrata).
+# `basalt` (the Basalt router — one server over several .basalt packs:
+# Qwen3.8-27B / Qwen4-35B-A3B / Inkling-2-Mini / ...; the request's model
+# field picks the model, one model in VRAM at a time; packs + config
+# prepared by setup.sh, see .env.example), or hand the box over to
+# PolyStrata (github.com/VecSzn/PolyStrata).
 #
-# Usage: ./switch.sh {ninfer|infernix|polystrata [model]}
+# Usage: ./switch.sh {ninfer|infernix|basalt|polystrata [model]}
 #
 # polystrata is not a compose service: it tears the compose stack down,
 # raises the ZFS ARC (PolyStrata streams its GGUF experts through the ARC
@@ -42,9 +46,9 @@ set -euo pipefail
 
 ENGINE="${1:-}"
 case "${ENGINE}" in
-  ninfer | infernix | polystrata) ;;
+  ninfer | infernix | basalt | polystrata) ;;
   *)
-    echo "usage: $(basename "$0") {ninfer|infernix|polystrata [model]}" >&2
+    echo "usage: $(basename "$0") {ninfer|infernix|basalt|polystrata [model]}" >&2
     exit 2
     ;;
 esac
@@ -55,6 +59,14 @@ cd "${ROOT_DIR}"
 
 if [ ! -f "${ENV_FILE}" ]; then
   echo "No .env found — run: cp .env.example .env   (then fill in the secrets)" >&2
+  exit 1
+fi
+
+# basalt serves whatever basalt/basalt_config.json lists — setup.sh writes
+# it from the BASALT_MODELS selection; without it the container would boot
+# straight into a config-missing crash.
+if [ "${ENGINE}" = "basalt" ] && [ ! -f "${ROOT_DIR}/basalt/basalt_config.json" ]; then
+  echo "basalt: no basalt/basalt_config.json — set BASALT_MODELS in .env and run ./setup.sh first" >&2
   exit 1
 fi
 
@@ -102,7 +114,7 @@ docker compose down --remove-orphans
 if grep -q '^COMPOSE_PROFILES=' "${ENV_FILE}"; then
   sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=${ENGINE}/" "${ENV_FILE}"
 else
-  printf '\n# Engine selection (see switch.sh): ninfer or infernix\nCOMPOSE_PROFILES=%s\n' "${ENGINE}" >> "${ENV_FILE}"
+  printf '\n# Engine selection (see switch.sh): ninfer, infernix, basalt or polystrata\nCOMPOSE_PROFILES=%s\n' "${ENGINE}" >> "${ENV_FILE}"
 fi
 echo "==> .env: COMPOSE_PROFILES=${ENGINE}"
 
@@ -182,6 +194,35 @@ if [ "${READY}" -eq 1 ]; then
   echo
   echo "Engine '${ENGINE}' is serving: ${URL}"
   echo "Boot log: docker logs -f ${ENGINE}"
+  if [ "${ENGINE}" = "basalt" ]; then
+    # The router answers /v1/models before any pack is materialized, and loads a
+    # model only when a request names it. Pre-warm the first configured pack so
+    # the first client is not the one paying for the load: POST /v1/load starts
+    # it, and /health (open, no key) carries "loaded": true once it landed.
+    ALIAS="$(sed -n 's/.*"alias": *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/basalt/basalt_config.json" | head -n 1)"
+    echo "==> pre-warming '${ALIAS}' via POST /v1/load (first boot materializes the pack — minutes)..."
+    curl -fsS -m 10 -X POST -H "Content-Type: application/json" \
+      ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
+      -d "{\"model\": \"${ALIAS}\"}" "http://localhost:${HOST_PORT}/v1/load" >/dev/null 2>&1 \
+      || echo "    (refused — the router will load it on the first request instead)"
+    LOADED=0
+    for i in $(seq 1 $((POLL_MIN * 12))); do
+      if curl -fsS -m 3 "http://localhost:${HOST_PORT}/health" 2>/dev/null | grep -Eq '"loaded": *true'; then
+        LOADED=1
+        break
+      fi
+      if [ $((i % 12)) -eq 0 ]; then
+        echo "    ... pack still loading ($((i / 12)) min elapsed)"
+      fi
+      sleep 5
+    done
+    if [ "${LOADED}" -eq 1 ]; then
+      echo "First model '${ALIAS}' loaded — the router is ready."
+    else
+      echo "Pack '${ALIAS}' still loading after ${POLL_MIN} min — the router serves requests as soon as it lands;" >&2
+      echo "watch: docker logs -f basalt" >&2
+    fi
+  fi
 else
   echo
   echo "NOT READY after ${POLL_MIN} min — inspect: docker logs --tail 80 ${ENGINE}" >&2

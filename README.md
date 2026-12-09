@@ -1,8 +1,9 @@
-# My local inference compose stack for Ninfer/Infernix on RTX5090
+# My local inference compose stack for Ninfer/Infernix/Basalt on RTX5090
 
-A minimal local inference stack: one GPU, two switchable engines —
-[NInfer](https://github.com/Neroued/ninfer) and
-[Infernix](https://github.com/Wallawalla47/Infernix) — one OpenAI-compatible
+A minimal local inference stack: one GPU, three switchable engines —
+[NInfer](https://github.com/Neroued/ninfer),
+[Infernix](https://github.com/Wallawalla47/Infernix) and the
+[Basalt](https://github.com/jesdga95/basalt) router — one OpenAI-compatible
 endpoint on port **8020**, plus a terminal-only benchmark service.
 Stripped-down, cleaned version of `~/repos/qwen3.8-27b-rtx5090`.
 
@@ -10,6 +11,7 @@ Stripped-down, cleaned version of `~/repos/qwen3.8-27b-rtx5090`.
 |---|---|---|
 | [`ninfer`](https://github.com/Neroued/ninfer) (default) | Qwen3.8-27B NVFP4 | single `.ninfer` artifact, ~17 GB |
 | [`infernix`](https://github.com/Wallawalla47/Infernix) | Qwen3.8-Flash-Next (125B MoE) | `.infernix` shards + n-gram volume, ~130 GB |
+| [`basalt`](https://github.com/jesdga95/basalt) | multi-model router: Qwen3.8-27B NVFP4, Qwen4-35B-A3B, Inkling-2-Mini (+ more — see `.env.example`) | `.basalt` packs, 17–123 GB each, one model in VRAM at a time |
 | [`polystrata`](https://github.com/VecSzn/PolyStrata) (host mode, not compose) | DeepSeek V4 Flash / GLM 5.3 Flash (GGUF MoE) | streamed through the ZFS ARC |
 
 Both publish host port 8020 with the same OpenAI-compatible API, so clients
@@ -57,18 +59,23 @@ launches).
 - Docker + NVIDIA Container Toolkit (comment block at the top of `setup.sh`
   links the install guide)
 - The engine source clones to build the images — house convention puts
-  third-party clones under `~/repos` (`~/repos/ninfer`, `~/repos/Infernix`);
-  point `NINFER_BUILD_DIR` / `INFERNIX_BUILD_DIR` at them with absolute
-  paths in `.env` (unset, compose falls back to sibling checkouts
-  `../ninfer` / `../Infernix`)
+  third-party clones under `~/repos` (`~/repos/ninfer`, `~/repos/Infernix`,
+  `~/repos/basalt`); point `NINFER_BUILD_DIR` / `INFERNIX_BUILD_DIR` /
+  `BASALT_BUILD_DIR` at them with absolute paths in `.env` (unset, compose
+  falls back to sibling checkouts `../ninfer` / `../Infernix` / `../basalt`).
+  Basalt releases weekly with deliberate breaking flag renames — build from
+  a pinned tag: `git -C ~/repos/basalt checkout v0.7.2`
 - ~20 GB disk for `./models/` (27B), plus ~130 GB NVMe for the Flash-Next
-  model if you use the infernix engine
+  model if you use the infernix engine, plus the `.basalt` packs you select
+  with `BASALT_MODELS` (~70 GB for the shipped three-model default)
 
 ## First run
 
 ```sh
 cp .env.example .env        # fill in NINFER_API_KEY (or leave empty on a trusted LAN)
 ./setup.sh                  # downloads tokenizer files + the .ninfer artifact (~17 GB)
+                            # + the BASALT_MODELS packs (~70 GB default), and writes
+                            #   basalt/basalt_config.json
 docker compose up -d --build  # first build compiles the engine (slow, one-time)
 # — or, after .env exists, just:
 ./switch.sh ninfer
@@ -84,6 +91,7 @@ curl -s http://localhost:8020/v1/models | head   # add -H "Authorization: Bearer
 
 ```sh
 ./switch.sh infernix    # stop 27B, start Flash-Next (first boot reads ~130 GB; up to 40 min)
+./switch.sh basalt      # the Basalt router (multi-model, see below)
 ./switch.sh ninfer      # back to the quick one
 ./switch.sh polystrata glm   # hand the box to PolyStrata (GLM 5.3 Flash; dsv4 for DeepSeek)
 ```
@@ -98,9 +106,37 @@ The Flash-Next model is **not** downloaded by `setup.sh` — one-time manual
 download into the dir `INFERX_MODELS_DIR` points at (see `.env.example`;
 the `<models dir>/ngram` mountpoint dir must exist).
 
+### Basalt is a router, not a single-model engine
+
+One `basalt` server holds a config (`basalt/basalt_config.json`, generated
+by `setup.sh` from the `BASALT_MODELS` selection) listing several `.basalt`
+packs. Exactly **one model is resident in VRAM**: the request's `model`
+field (an alias like `qwen3.8-27b` or `qwen4-35b-a3b`) loads its pack on
+first use and a swap evicts the previous model — conversations of at
+least 8192 tokens survive that: the generated config gives the engine a
+20 GiB disk conversation cache (written under `./basalt/` on NVMe), so a
+returning session reads its state back instead of re-prefilling.
+`/v1/models` lists the load states; the router itself answers within
+seconds of container start, so `switch.sh` pre-warms the first configured
+pack with `POST /v1/load` and waits for `"loaded": true` on `/health`
+before declaring ready. Clients keep the same port + key as the other
+engines; basalt additionally speaks the Anthropic API and exposes
+`/health` + `/metrics`.
+
+**Watch it live:** `http://localhost:8020/` serves basalt's own stats
+page — per-second decode/prefill charts, the expert placement map (which
+experts live in VRAM, RAM or NVMe — the Flash-Next/hy4 SSD story is drawn
+there), and a model picker; its console tab asks for the stack API key.
+The *history* goes to the homeops observer: it already scrapes
+`192.168.2.3:8020/metrics` (job `deck`), so `basalt_*` series land in
+VictoriaMetrics and Grafana's **Inference deck** dashboard
+(`dashboards.home/d/deck-inference`, row 7 — plus `DeckBasalt*` alert
+rules in the observer's vmalert config).
+
 ## Benchmarks (terminal-only)
 
-The `bench` service (ninfer profile) autostarts with the stack, touches the
+The `bench` service (ninfer profile; `bench-basalt` on the basalt profile)
+autostarts with the stack, touches the
 GPU only while a run is in flight, and speaks a small REST API on loopback
 port 8040 (endpoints documented in `benchmarks/server.py`):
 
@@ -124,7 +160,7 @@ shared between service runs and local runs.
 ## Day-2 operations
 
 ```sh
-docker logs -f ninfer | tail      # engine log (also: infernix, bench)
+docker logs -f ninfer | tail      # engine log (also: infernix, basalt, bench, bench-basalt)
 docker restart ninfer             # restart one service
 docker compose down               # stop everything
 docker compose up -d --build      # rebuild after touching the engine checkouts
