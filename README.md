@@ -123,6 +123,13 @@ before declaring ready. Clients keep the same port + key as the other
 engines; basalt additionally speaks the Anthropic API and exposes
 `/health` + `/metrics`.
 
+The two packs with an embedded n-gram lookup table (`qwen4-35b-a3b`,
+`hy4-flash`) are stored by `setup.sh` under `./models/ple/`: give that
+directory a dataset tuned for 4 KiB reads (`recordsize=8K
+compression=off primarycache=metadata`, commands in the env template) or
+the table lookups pay ~32x read amplification on the regular 128K/lz4
+pool — `setup.sh` warns if it is not a mountpoint.
+
 **Watch it live:** `http://localhost:8020/` serves basalt's own stats
 page — per-second decode/prefill charts, the expert placement map (which
 experts live in VRAM, RAM or NVMe — the Flash-Next/hy4 SSD story is drawn

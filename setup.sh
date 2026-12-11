@@ -62,12 +62,14 @@ BASALT_MODELS="${BASALT_MODELS:-}"
 basalt_pack() {
   case "$1" in
     qwen3.8-27b)        echo "jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt qwen3.8-27b int8" ;;
-    qwen4-35b-a3b)      echo "jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt qwen4-35b-a3b int8" ;;
+    # 'ple' flag = pack embeds an n-gram table that basalt reads in 4 KiB
+    # synchronous reads; it lands under models/ple (see download loop).
+    qwen4-35b-a3b)      echo "jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt qwen4-35b-a3b int8 ple" ;;
     inkling-2-mini)     echo "jesdga/Inkling-2-Mini-Basalt Inkling-2-Mini-NVFP4-MX8.basalt inkling-2-mini int8" ;;
     qwen3.6-35b-a3b)    echo "jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt qwen3.6-35b-a3b int8" ;;
     gemma-4-26b-a4b)    echo "jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt gemma-4-26b-a4b fp8" ;;
     qwen3.8-flash-next) echo "jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt qwen3.8-flash-next int8 ssd" ;;
-    hy4-flash)          echo "florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt Hy4-flash-Hybrid-25L-Q4_K-16L-Q3_K.basalt hy4-flash fp8 ssd" ;;
+    hy4-flash)          echo "florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt Hy4-flash-Hybrid-25L-Q4_K-16L-Q3_K.basalt hy4-flash fp8 ssd ple" ;;
     *) return 1 ;;
   esac
 }
@@ -178,16 +180,29 @@ if [ -n "${BASALT_MODELS}" ]; then
     }
     # shellcheck disable=SC2086  # word-split the fixed 4-5 field table row
     set -- ${spec}
-    brepo="$1"; bpack="$2"; bal="$3"; bkv="$4"; bextra="${5:-}"
+    brepo="$1"; bpack="$2"; bal="$3"; bkv="$4"; bflags=" ${*:5} "  # fields 5+ = flag set
+    # ple packs go under models/ple: that dir should be the ZFS dataset
+    # zfsdata/data/ai-models/basalt-ple (recordsize=8K compression=off
+    # primarycache=metadata — same recipe as the infernix ngram volume).
+    # On the 128K/lz4 dataset underneath, every 4 KiB table read drags a
+    # full 128 KiB block off disk and lz4-decompresses it (~32x read
+    # amplification at decode-critical latency). Everything else —
+    # sequential pack materialization, expert file-tier reads, the
+    # conversation cache — is happy on 128K/lz4 and stays in ./models.
+    bdir="${MODEL_DIR}"; bsub=""
+    case "${bflags}" in *" ple "*)
+      bdir="${MODEL_DIR}/ple"; bsub="ple/"
+      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata zfsdata/data/ai-models/basalt-ple && sudo zfs set mountpoint=${bdir} zfsdata/data/ai-models/basalt-ple" >&2
+    ;; esac
     echo "About to download the Basalt pack ${bpack} from ${brepo}:"
-    echo "hf download ${brepo} ${bpack} --local-dir ${MODEL_DIR}"
+    echo "hf download ${brepo} ${bpack} --local-dir ${bdir}"
     HF_XET_HIGH_PERFORMANCE=1 hf download \
       "${brepo}" \
       "${bpack}" \
-      --local-dir "${MODEL_DIR}"
+      --local-dir "${bdir}"
     tail=""
-    [ "${bextra}" = "ssd" ] && tail=", \"stall-seconds\": 120"
-    ENTRIES+=("{\"model\": \"/models/${bpack}\", \"alias\": \"${bal}\", \"kv\": \"${bkv}\"${tail}}")
+    case "${bflags}" in *" ssd "*) tail=", \"stall-seconds\": 120" ;; esac
+    ENTRIES+=("{\"model\": \"/models/${bsub}${bpack}\", \"alias\": \"${bal}\", \"kv\": \"${bkv}\"${tail}}")
   done
   mkdir -p "${ROOT_DIR}/basalt"
   # Engine-level block only carries flags EVERY model has (a flag a model
