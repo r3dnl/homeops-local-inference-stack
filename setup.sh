@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# setup.sh — download the Qwen3.8-27B assets (tokenizer files + the NInfer
-# engine artifact) into ./models/. The Flash-Next model for the infernix
-# engine is a separate one-time manual download (see .env.example); this
-# script never fetches it. When
-# BASALT_MODELS is set (see .env.example), the selected .basalt packs are
-# additionally downloaded into ./models/ and basalt/basalt_config.json is
-# (re)generated for the router service.
+# setup.sh — download the model assets into ./models/. What it fetches
+# depends on COMPOSE_PROFILES (read from .env): the tokenizer files are
+# always downloaded (the bench suite needs ./models/<subdir>/tokenizer.json
+# for token-accurate padding); the ~17 GB NInfer .ninfer artifact is fetched
+# ONLY for the ninfer profile; and when BASALT_MODELS is set (see
+# .env.example), the selected .basalt packs are downloaded and
+# basalt/basalt_config.json is (re)generated for the router service. The
+# Flash-Next (infernix) model is a separate one-time manual download, never
+# fetched here.
 set -euo pipefail
 
 # Requirements: Docker + the NVIDIA Container Toolkit
@@ -160,15 +162,25 @@ HF_XET_HIGH_PERFORMANCE=1 hf download \
 
 NINFER_REV_ARGS=()
 [ -n "${NINFER_REVISION}" ] && NINFER_REV_ARGS+=(--revision "${NINFER_REVISION}")
+# Only the ninfer engine loads the .ninfer artifact. The basalt router reads
+# .basalt packs, infernix reads .infernix + .ngram, polystrata is its own
+# thing — skip the ~17 GB download for those. No COMPOSE_PROFILES (fresh
+# clone, no .env) falls back to the repo's historic default: fetch it.
+case "${COMPOSE_PROFILES:-ninfer}" in
+  ninfer)
+    echo "About to download the NInfer artifact (~17 GB) ${NINFER_ARTIFACT}${NINFER_REVISION:+ @ ${NINFER_REVISION}}:"
+    echo "hf download ${NINFER_ARTIFACT_REPO} ${NINFER_ARTIFACT} ${NINFER_REV_ARGS[@]+${NINFER_REV_ARGS[@]}} --local-dir ${MODEL_DIR}"
 
-echo "About to download the NInfer artifact (~17 GB) ${NINFER_ARTIFACT}${NINFER_REVISION:+ @ ${NINFER_REVISION}}:"
-echo "hf download ${NINFER_ARTIFACT_REPO} ${NINFER_ARTIFACT} ${NINFER_REV_ARGS[@]+${NINFER_REV_ARGS[@]}} --local-dir ${MODEL_DIR}"
-
-HF_XET_HIGH_PERFORMANCE=1 hf download \
-  "${NINFER_ARTIFACT_REPO}" \
-  "${NINFER_ARTIFACT}" \
-  ${NINFER_REV_ARGS[@]+"${NINFER_REV_ARGS[@]}"} \
-  --local-dir "${MODEL_DIR}"
+    HF_XET_HIGH_PERFORMANCE=1 hf download \
+      "${NINFER_ARTIFACT_REPO}" \
+      "${NINFER_ARTIFACT}" \
+      ${NINFER_REV_ARGS[@]+"${NINFER_REV_ARGS[@]}"} \
+      --local-dir "${MODEL_DIR}"
+    ;;
+  *)
+    echo "Skipping the NInfer artifact download (COMPOSE_PROFILES=${COMPOSE_PROFILES}; that engine does not read .ninfer)."
+    ;;
+esac
 
 # --- Basalt packs + router config (only when BASALT_MODELS is set) ---
 if [ -n "${BASALT_MODELS}" ]; then
