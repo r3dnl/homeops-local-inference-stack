@@ -195,33 +195,18 @@ if [ "${READY}" -eq 1 ]; then
   echo "Engine '${ENGINE}' is serving: ${URL}"
   echo "Boot log: docker logs -f ${ENGINE}"
   if [ "${ENGINE}" = "basalt" ]; then
-    # The router answers /v1/models before any pack is materialized, and loads a
-    # model only when a request names it. Pre-warm the first configured pack so
-    # the first client is not the one paying for the load: POST /v1/load starts
-    # it, and /health (open, no key) carries "loaded": true once it landed.
+    # The router loads a model the moment a request names it (and /health carries
+    # "loaded": true once it lands), so the first client pays the materialize
+    # minutes. Fire POST /v1/load for the first configured alias to warm it in the
+    # background while the switch returns — best-effort, never a gate: if it's
+    # refused or still loading, the first request just loads it inline instead.
     ALIAS="$(sed -n 's/.*"alias": *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/basalt/basalt_config.json" | head -n 1)"
-    echo "==> pre-warming '${ALIAS}' via POST /v1/load (first boot materializes the pack — minutes)..."
+    echo "==> warming '${ALIAS}' in the background (POST /v1/load; first use is instant once it lands, else the first request loads it inline)"
     curl -fsS -m 10 -X POST -H "Content-Type: application/json" \
       ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \
       -d "{\"model\": \"${ALIAS}\"}" "http://localhost:${HOST_PORT}/v1/load" >/dev/null 2>&1 \
       || echo "    (refused — the router will load it on the first request instead)"
-    LOADED=0
-    for i in $(seq 1 $((POLL_MIN * 12))); do
-      if curl -fsS -m 3 "http://localhost:${HOST_PORT}/health" 2>/dev/null | grep -Eq '"loaded": *true'; then
-        LOADED=1
-        break
-      fi
-      if [ $((i % 12)) -eq 0 ]; then
-        echo "    ... pack still loading ($((i / 12)) min elapsed)"
-      fi
-      sleep 5
-    done
-    if [ "${LOADED}" -eq 1 ]; then
-      echo "First model '${ALIAS}' loaded — the router is ready."
-    else
-      echo "Pack '${ALIAS}' still loading after ${POLL_MIN} min — the router serves requests as soon as it lands;" >&2
-      echo "watch: docker logs -f basalt" >&2
-    fi
+    echo "    watch load progress: docker logs -f basalt"
   fi
 else
   echo
