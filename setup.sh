@@ -206,7 +206,7 @@ if [ -n "${BASALT_MODELS}" ]; then
     bdir="${MODEL_DIR}"; bsub=""
     case "${bflags}" in *" ple "*)
       bdir="${MODEL_DIR}/ple"; bsub="ple/"
-      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata <pool>/stack-ple && sudo zfs set mountpoint=${bdir} <pool>/stack-ple && sudo chown $USER ${bdir}" >&2
+      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata <pool>/ngram-basalt && sudo zfs set mountpoint=${bdir} <pool>/ngram-basalt && sudo chown $USER ${bdir}" >&2
     ;; esac
     echo "About to download the Basalt pack ${bpack} from ${brepo}:"
     echo "hf download ${brepo} ${bpack} --local-dir ${bdir}"

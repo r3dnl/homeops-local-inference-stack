@@ -139,7 +139,7 @@ repo directory; both can point anywhere. On this deck they live on the
 NVMe AI-models pool — the actively-used tier (`data-zfs` is a
 USB-attached SSD for cold storage only): `MODEL_DIR=/mnt/zdata/ai-models/stack`,
 `BASALT_DATA_DIR=/mnt/zdata/ai-models/stack-runtime`, with
-`zfsdata/data/ai-models/stack-ple` mounted at `$MODEL_DIR/ple`.
+`zfsdata/data/ai-models/ngram-basalt` mounted at `$MODEL_DIR/ple`.
 
 **Watch it live:** `http://localhost:8020/` serves basalt's own stats
 page — per-second decode/prefill charts, the expert placement map (which
