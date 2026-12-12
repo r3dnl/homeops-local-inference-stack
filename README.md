@@ -136,9 +136,10 @@ All model files (`MODEL_DIR`: packs, artifacts, tokenizer dir) and
 basalt's writable engine dir (`BASALT_DATA_DIR`: generated config, engine
 logs, expert disk tier, conversation cache — it grows) default to the
 repo directory; both can point anywhere. On this deck they live on the
-dedicated AI-data pool: `MODEL_DIR=/data-zfs/models/stack`,
-`BASALT_DATA_DIR=/data-zfs/models/stack-runtime`, with
-`data-zfs/models/stack-ple` mounted at `$MODEL_DIR/ple`.
+NVMe AI-models pool — the actively-used tier (`data-zfs` is a
+USB-attached SSD for cold storage only): `MODEL_DIR=/mnt/zdata/ai-models/stack`,
+`BASALT_DATA_DIR=/mnt/zdata/ai-models/stack-runtime`, with
+`zfsdata/data/ai-models/stack-ple` mounted at `$MODEL_DIR/ple`.
 
 **Watch it live:** `http://localhost:8020/` serves basalt's own stats
 page — per-second decode/prefill charts, the expert placement map (which
