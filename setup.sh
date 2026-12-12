@@ -27,6 +27,7 @@ if [ -f "${ROOT_DIR}/.env" ]; then
 fi
 
 MODEL_DIR="${MODEL_DIR:-${ROOT_DIR}/models}"
+BASALT_DATA_DIR="${BASALT_DATA_DIR:-${ROOT_DIR}/basalt}"  # basalt engine dir: generated config + the /data bind
 # Tokenizer source (Apache-2.0, RTX 5090 NVFP4 export of Qwen/Qwen3.8-27B):
 #   https://huggingface.co/gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090
 # The bench suite needs ./models/<subdir>/tokenizer.json for token-accurate
@@ -193,18 +194,19 @@ if [ -n "${BASALT_MODELS}" ]; then
     # shellcheck disable=SC2086  # word-split the fixed 4-5 field table row
     set -- ${spec}
     brepo="$1"; bpack="$2"; bal="$3"; bkv="$4"; bflags=" ${*:5} "  # fields 5+ = flag set
-    # ple packs go under models/ple: that dir should be the ZFS dataset
-    # zfsdata/data/ai-models/basalt-ple (recordsize=8K compression=off
-    # primarycache=metadata — same recipe as the infernix ngram volume).
+    # ple packs go under ${MODEL_DIR}/ple: that dir wants its own 8K
+    # dataset (recordsize=8K compression=off primarycache=metadata — same
+    # recipe as the infernix ngram volume; commands in the env template's
+    # Storage placement section).
     # On the 128K/lz4 dataset underneath, every 4 KiB table read drags a
     # full 128 KiB block off disk and lz4-decompresses it (~32x read
     # amplification at decode-critical latency). Everything else —
     # sequential pack materialization, expert file-tier reads, the
-    # conversation cache — is happy on 128K/lz4 and stays in ./models.
+    # conversation cache — is happy on 128K/lz4 and stays in ${MODEL_DIR}.
     bdir="${MODEL_DIR}"; bsub=""
     case "${bflags}" in *" ple "*)
       bdir="${MODEL_DIR}/ple"; bsub="ple/"
-      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata zfsdata/data/ai-models/basalt-ple && sudo zfs set mountpoint=${bdir} zfsdata/data/ai-models/basalt-ple" >&2
+      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata <pool>/stack-ple && sudo zfs set mountpoint=${bdir} <pool>/stack-ple && sudo chown $USER ${bdir}" >&2
     ;; esac
     echo "About to download the Basalt pack ${bpack} from ${brepo}:"
     echo "hf download ${brepo} ${bpack} --local-dir ${bdir}"
@@ -216,7 +218,7 @@ if [ -n "${BASALT_MODELS}" ]; then
     case "${bflags}" in *" ssd "*) tail=", \"stall-seconds\": 120" ;; esac
     ENTRIES+=("{\"model\": \"/models/${bsub}${bpack}\", \"alias\": \"${bal}\", \"kv\": \"${bkv}\"${tail}}")
   done
-  mkdir -p "${ROOT_DIR}/basalt"
+  mkdir -p "${BASALT_DATA_DIR}"
   # Engine-level block only carries flags EVERY model has (a flag a model
   # lacks is left out for it with a start-line note; a VALUE a model
   # refuses would stop the server, which is why kv stays per entry).
@@ -230,8 +232,8 @@ if [ -n "${BASALT_MODELS}" ]; then
     # conversation-cache-disk-mib: conversations of >= 8192 tokens are written to
     # disk when a model swap or restart evicts them, and a returning prompt reads
     # them back instead of re-prefilling. Without it the router's one-model-in-VRAM
-    # design punishes multi-model use. Budget lands under ./basalt (the /data bind
-    # mount) on the deck's NVMe; the 4 GiB-free floor and LRU cap are the engine's.
+    # design punishes multi-model use. Budget lands under BASALT_DATA_DIR (the
+    # /data bind mount) on NVMe; the 4 GiB-free floor and LRU cap are the engine's.
     printf '  "engine": { "max-context": 262144, "max-running": 8, "ram-reserve-mib": 8192, "vision": "dynamic", "conversation-cache-disk-mib": 20480 },\n'
     printf '  "models": [\n'
     bfirst=1
@@ -240,8 +242,8 @@ if [ -n "${BASALT_MODELS}" ]; then
       printf '    %s' "${entry}"
     done
     printf '\n  ]\n}\n'
-  } > "${ROOT_DIR}/basalt/basalt_config.json"
-  echo "Wrote ${ROOT_DIR}/basalt/basalt_config.json (models: ${BASALT_MODELS})"
+  } > "${BASALT_DATA_DIR}/basalt_config.json"
+  echo "Wrote ${BASALT_DATA_DIR}/basalt_config.json (models: ${BASALT_MODELS})"
   echo "Router note: one model in VRAM at a time — the request's model field loads it on demand; a swap evicts the previous model, but conversations >= 8K tokens survive via the disk conversation cache (20 GiB budget under ./basalt)."
 fi
 

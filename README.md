@@ -114,21 +114,31 @@ packs. Exactly **one model is resident in VRAM**: the request's `model`
 field (an alias like `qwen3.8-27b` or `qwen4-35b-a3b`) loads its pack on
 first use and a swap evicts the previous model — conversations of at
 least 8192 tokens survive that: the generated config gives the engine a
-20 GiB disk conversation cache (written under `./basalt/` on NVMe), so a
+20 GiB disk conversation cache (written to the engine data dir, default
+`./basalt/`), so a
 returning session reads its state back instead of re-prefilling.
 `/v1/models` lists the load states; the router itself answers within
-seconds of container start, so `switch.sh` pre-warms the first configured
-pack with `POST /v1/load` and waits for `"loaded": true` on `/health`
-before declaring ready. Clients keep the same port + key as the other
+seconds of container start, and `switch.sh` fires a best-effort
+background `POST /v1/load` for the first configured pack — an unwarmed
+model simply loads on the request that first names it. Clients keep the
+same port + key as the other
 engines; basalt additionally speaks the Anthropic API and exposes
 `/health` + `/metrics`.
 
 The two packs with an embedded n-gram lookup table (`qwen4-35b-a3b`,
-`hy4-flash`) are stored by `setup.sh` under `./models/ple/`: give that
+`hy4-flash`) are stored by `setup.sh` under `$MODEL_DIR/ple/`: give that
 directory a dataset tuned for 4 KiB reads (`recordsize=8K
 compression=off primarycache=metadata`, commands in the env template) or
 the table lookups pay ~32x read amplification on the regular 128K/lz4
 pool — `setup.sh` warns if it is not a mountpoint.
+
+All model files (`MODEL_DIR`: packs, artifacts, tokenizer dir) and
+basalt's writable engine dir (`BASALT_DATA_DIR`: generated config, engine
+logs, expert disk tier, conversation cache — it grows) default to the
+repo directory; both can point anywhere. On this deck they live on the
+dedicated AI-data pool: `MODEL_DIR=/data-zfs/models/stack`,
+`BASALT_DATA_DIR=/data-zfs/models/stack-runtime`, with
+`data-zfs/models/stack-ple` mounted at `$MODEL_DIR/ple`.
 
 **Watch it live:** `http://localhost:8020/` serves basalt's own stats
 page — per-second decode/prefill charts, the expert placement map (which

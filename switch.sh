@@ -62,16 +62,17 @@ if [ ! -f "${ENV_FILE}" ]; then
   exit 1
 fi
 
-# basalt serves whatever basalt/basalt_config.json lists — setup.sh writes
-# it from the BASALT_MODELS selection; without it the container would boot
-# straight into a config-missing crash.
-if [ "${ENGINE}" = "basalt" ] && [ ! -f "${ROOT_DIR}/basalt/basalt_config.json" ]; then
-  echo "basalt: no basalt/basalt_config.json — set BASALT_MODELS in .env and run ./setup.sh first" >&2
-  exit 1
-fi
-
+# basalt serves whatever basalt_config.json lists — setup.sh writes it from
+# the BASALT_MODELS selection into BASALT_DATA_DIR (default ./basalt);
+# without it the container would boot straight into a config-missing crash.
 # Read one KEY=value line from .env (empty when the key is absent).
 get_env() { grep -E "^$1=" "${ENV_FILE}" | tail -1 | cut -d= -f2- || true; }
+BASALT_DATA="$(get_env BASALT_DATA_DIR)"
+[ -n "${BASALT_DATA}" ] || BASALT_DATA="${ROOT_DIR}/basalt"
+if [ "${ENGINE}" = "basalt" ] && [ ! -f "${BASALT_DATA}/basalt_config.json" ]; then
+  echo "basalt: no ${BASALT_DATA}/basalt_config.json — set BASALT_MODELS in .env and run ./setup.sh first" >&2
+  exit 1
+fi
 
 # --- PolyStrata side of the switch (not a compose service: `down` cannot reach it) ---
 ZFS_ARC_MAX=/sys/module/zfs/parameters/zfs_arc_max
@@ -200,7 +201,7 @@ if [ "${READY}" -eq 1 ]; then
     # minutes. Fire POST /v1/load for the first configured alias to warm it in the
     # background while the switch returns — best-effort, never a gate: if it's
     # refused or still loading, the first request just loads it inline instead.
-    ALIAS="$(sed -n 's/.*"alias": *"\([^"]*\)".*/\1/p' "${ROOT_DIR}/basalt/basalt_config.json" | head -n 1)"
+    ALIAS="$(sed -n 's/.*"alias": *"\([^"]*\)".*/\1/p' "${BASALT_DATA}/basalt_config.json" | head -n 1)"
     echo "==> warming '${ALIAS}' in the background (POST /v1/load; first use is instant once it lands, else the first request loads it inline)"
     curl -fsS -m 10 -X POST -H "Content-Type: application/json" \
       ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} \

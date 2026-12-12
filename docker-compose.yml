@@ -22,8 +22,10 @@
 #
 # Model selection comes from .env (see .env.example); unset keys keep the
 # defaults, which serve the stock Qwen3.8-27B NVFP4 model:
-#   MODEL_SUBDIR        tokenizer dir under ./models/ (setup.sh downloads it)
-#   NINFER_ARTIFACT     the .ninfer engine artifact under ./models/
+#   MODEL_DIR           model-file dir for every engine (.basalt packs,
+#                       .ninfer artifacts, tokenizer dir); default ./models/
+#   MODEL_SUBDIR        tokenizer dir under ${MODEL_DIR} (setup.sh downloads it)
+#   NINFER_ARTIFACT     the .ninfer engine artifact under ${MODEL_DIR}
 #   SERVED_MODEL_NAME   value for --model-id
 #   NINFER_API_KEY      bearer / x-api-key value, empty = no auth
 #   NINFER_HOST_PORT    host port for the engine API (default 8020)
@@ -67,7 +69,7 @@ services:
     volumes:
       # NInfer artifact (single .ninfer file) + tokenizer dir for the bench
       # service, both downloaded by setup.sh, mounted read-only
-      - ./models:/models:ro
+      - ${MODEL_DIR:-./models}:/models:ro
     environment:
       - CUDA_VISIBLE_DEVICES=0
       # Bearer / x-api-key value — from .env, leave empty to disable auth
@@ -227,13 +229,15 @@ services:
     volumes:
       # .basalt packs (setup.sh downloads the BASALT_MODELS selection),
       # mounted read-only like the other engines' model dirs
-      - ./models:/models:ro
+      - ${MODEL_DIR:-./models}:/models:ro
       # Writable engine dir: the generated basalt_config.json (the image
       # entrypoint convention) + HOME for the server cache (~/.cache/
-      # basalt: engine logs, disk tier, per-model totals file).
+      # basalt: engine logs, disk tier, per-model totals file) + the disk
+      # conversation cache. BASALT_DATA_DIR moves it off the repo dir
+      # (the deck points it at the dedicated AI-data pool).
       # Pack paths in the config are /models/<file> (absolute) so the
       # config is path-stable regardless of its own location.
-      - ./basalt:/data
+      - ${BASALT_DATA_DIR:-./basalt}:/data
     environment:
       - CUDA_VISIBLE_DEVICES=0
       # Server cache home (see the /data mount above)
@@ -291,7 +295,7 @@ services:
     volumes:
       # Tokenizer files for token-accurate padding (setup.sh downloads just
       # the tokenizer into this dir)
-      - ./models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
+      - ${MODEL_DIR:-./models}/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
       # Benchmark results: run reports + run index, shared with local runs
       # (host-side files under benchmarks/results/, gitignored)
       - ./benchmarks/results:/app/benchmarks/results
@@ -319,7 +323,7 @@ services:
       - BENCH_MODEL=${SERVED_MODEL_NAME:-qwen3.8-27b}
       - BENCH_TIMEOUT_S=${BENCH_TIMEOUT_S:-600}
     volumes:
-      - ./models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
+      - ${MODEL_DIR:-./models}/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
       - ./benchmarks/results:/app/benchmarks/results
     ports:
       # Loopback-only
