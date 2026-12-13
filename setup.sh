@@ -65,14 +65,14 @@ BASALT_MODELS="${BASALT_MODELS:-}"
 basalt_pack() {
   case "$1" in
     qwen3.8-27b)        echo "jesdga/Qwen3.8-27B-Basalt Qwen3.8-27B-QUASAR-NVFP4.basalt qwen3.8-27b int8" ;;
-    # 'ple' flag = pack embeds an n-gram table that basalt reads in 4 KiB
-    # synchronous reads; it lands under models/ple (see download loop).
-    qwen4-35b-a3b)      echo "jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt qwen4-35b-a3b int8 ple" ;;
+    # 'ngram' flag = pack embeds an n-gram table that basalt reads in 4 KiB
+    # synchronous reads; it lands under models/ngram (see download loop).
+    qwen4-35b-a3b)      echo "jesdga/Qwen4-35B-A3B-Basalt Qwen4-35B-A3B-NVFP4.basalt qwen4-35b-a3b int8 ngram" ;;
     inkling-2-mini)     echo "jesdga/Inkling-2-Mini-Basalt Inkling-2-Mini-NVFP4-MX8.basalt inkling-2-mini int8" ;;
     qwen3.6-35b-a3b)    echo "jesdga/Qwen3.6-35B-A3B-Basalt Qwen3.6-35B-A3B-NVFP4.basalt qwen3.6-35b-a3b int8" ;;
     gemma-4-26b-a4b)    echo "jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt gemma-4-26b-a4b fp8" ;;
     qwen3.8-flash-next) echo "jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt qwen3.8-flash-next int8 ssd" ;;
-    hy4-flash)          echo "florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt Hy4-flash-Hybrid-25L-Q4_K-16L-Q3_K.basalt hy4-flash fp8 ssd ple" ;;
+    hy4-flash)          echo "florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt Hy4-flash-Hybrid-25L-Q4_K-16L-Q3_K.basalt hy4-flash fp8 ssd ngram" ;;
     *) return 1 ;;
   esac
 }
@@ -194,7 +194,7 @@ if [ -n "${BASALT_MODELS}" ]; then
     # shellcheck disable=SC2086  # word-split the fixed 4-5 field table row
     set -- ${spec}
     brepo="$1"; bpack="$2"; bal="$3"; bkv="$4"; bflags=" ${*:5} "  # fields 5+ = flag set
-    # ple packs go under ${MODEL_DIR}/ple: that dir wants its own 8K
+    # ngram-table packs go under ${MODEL_DIR}/ngram: that dir wants its own 8K
     # dataset (recordsize=8K compression=off primarycache=metadata — same
     # recipe as the infernix ngram volume; commands in the env template's
     # Storage placement section).
@@ -204,9 +204,9 @@ if [ -n "${BASALT_MODELS}" ]; then
     # sequential pack materialization, expert file-tier reads, the
     # conversation cache — is happy on 128K/lz4 and stays in ${MODEL_DIR}.
     bdir="${MODEL_DIR}"; bsub=""
-    case "${bflags}" in *" ple "*)
-      bdir="${MODEL_DIR}/ple"; bsub="ple/"
-      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata <pool>/ngram-basalt && sudo zfs set mountpoint=${bdir} <pool>/ngram-basalt && sudo chown $USER ${bdir}" >&2
+    case "${bflags}" in *" ngram "*)
+      bdir="${MODEL_DIR}/ngram"; bsub="ngram/"
+      mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata <pool>/basalt-ngram && sudo zfs set mountpoint=${bdir} <pool>/basalt-ngram && sudo chown $USER ${bdir}" >&2
     ;; esac
     echo "About to download the Basalt pack ${bpack} from ${brepo}:"
     echo "hf download ${brepo} ${bpack} --local-dir ${bdir}"

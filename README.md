@@ -126,7 +126,7 @@ engines; basalt additionally speaks the Anthropic API and exposes
 `/health` + `/metrics`.
 
 The two packs with an embedded n-gram lookup table (`qwen4-35b-a3b`,
-`hy4-flash`) are stored by `setup.sh` under `$MODEL_DIR/ple/`: give that
+`hy4-flash`) are stored by `setup.sh` under `$MODEL_DIR/ngram/`: give that
 directory a dataset tuned for 4 KiB reads (`recordsize=8K
 compression=off primarycache=metadata`, commands in the env template) or
 the table lookups pay ~32x read amplification on the regular 128K/lz4
@@ -139,7 +139,7 @@ repo directory; both can point anywhere. On this deck they live on the
 NVMe AI-models pool — the actively-used tier (`data-zfs` is a
 USB-attached SSD for cold storage only): `MODEL_DIR=/mnt/zdata/ai-models/stack`,
 `BASALT_DATA_DIR=/mnt/zdata/ai-models/stack-runtime`, with
-`zfsdata/data/ai-models/ngram-basalt` mounted at `$MODEL_DIR/ple`.
+`zfsdata/data/ai-models/basalt-ngram` mounted at `$MODEL_DIR/ngram`.
 
 **Watch it live:** `http://localhost:8020/` serves basalt's own stats
 page — per-second decode/prefill charts, the expert placement map (which
