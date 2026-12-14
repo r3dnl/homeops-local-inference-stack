@@ -96,7 +96,9 @@ DEFAULT_INSTRUCTION = (
 )
 DEFAULT_MAX_TOKENS = 256
 # ~265K token KV pool at --gpu-memory-utilization 0.95 (see README).
-KV_POOL_TOKENS_APPROX = 265000
+# Stale for basalt: its elastic KV ceiling is 8 slots x 262144 = 2097152
+# tokens (startup log "ceiling=..."). Override per run: BENCH_KV_POOL_TOKENS.
+KV_POOL_TOKENS_APPROX = int(os.environ.get("BENCH_KV_POOL_TOKENS", 0)) or 265000
 # Seed offset for the 400 retry pass, so a retry never reuses the exact
 # prefix its failed attempt may have parked in the prefix cache.
 RETRY_SEED_OFFSET = 5000
