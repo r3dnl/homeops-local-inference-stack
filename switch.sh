@@ -33,7 +33,9 @@
 #   3. Remove containers `down` left behind: compose's `down` skips services
 #      whose profile just went inactive, so the previous engine would
 #      survive and keep holding host port 8020 + the GPU. Leftovers are
-#      found via the compose project label.
+#      found via the compose project label — and, for stacks started from
+#      a *different* project (e.g. an older repo checkout), by host port:
+#      anything still publishing the engine port is stopped and removed.
 #   4. `docker compose up -d` — with `--build` only when the selected
 #      engine's image was never built (a first build is slow: NInfer and
 #      Infernix compile their C++/CUDA engines). Rebuild the current sibling
@@ -119,6 +121,10 @@ else
 fi
 echo "==> .env: COMPOSE_PROFILES=${ENGINE}"
 
+# Host port the engine publishes (read early: step 3's squatter sweep needs it).
+HOST_PORT="$(get_env NINFER_HOST_PORT)"
+HOST_PORT="${HOST_PORT:-8020}"
+
 # 3. Remove containers `down` left behind (the previous engine's services
 # are now in the inactive profile — compose skips them in `down`).
 PROJECT_NAME="$(get_env COMPOSE_PROJECT_NAME)"
@@ -130,6 +136,16 @@ if [ -n "${LEFTOVERS}" ]; then
   echo "==> removing containers left behind by the previous engine"
   # shellcheck disable=SC2086
   docker rm -f ${LEFTOVERS}
+fi
+# The project-label filter is blind to a stack started from a *different*
+# compose project (an older repo checkout): its `up` would fail with
+# "Bind for 0.0.0.0:8020 failed: port is already allocated" and the old
+# engine would keep serving. Anything still publishing our host port goes.
+SQUATTERS="$(docker ps -q --filter "publish=${HOST_PORT}" || true)"
+if [ -n "${SQUATTERS}" ]; then
+  echo "==> removing foreign containers publishing host port ${HOST_PORT}: $(docker inspect --format '{{.Name}}' ${SQUATTERS} | tr '\n' ' ')"
+  # shellcheck disable=SC2086
+  docker rm -f ${SQUATTERS}
 fi
 
 # 3b. polystrata: no image to build, no stack to bring up - hand the box over.
@@ -167,8 +183,6 @@ fi
 # 5. Smoke test: poll /v1/models on the engine's host port. Both engines
 # publish NINFER_HOST_PORT and take the same NINFER_API_KEY.
 API_KEY="$(get_env NINFER_API_KEY)"
-HOST_PORT="$(get_env NINFER_HOST_PORT)"
-HOST_PORT="${HOST_PORT:-8020}"
 URL="http://localhost:${HOST_PORT}/v1/models"
 AUTH_ARGS=()
 [ -n "${API_KEY}" ] && AUTH_ARGS=(-H "Authorization: Bearer ${API_KEY}")
