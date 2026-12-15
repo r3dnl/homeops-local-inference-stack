@@ -169,25 +169,47 @@ autostarts with the stack, touches the GPU only while a run is in flight, and
 speaks a small REST API (endpoints documented in `benchmarks/server.py`).
 A separate decoupled frontend — `bench-ui` / `bench-ui-basalt`, a plain
 nginx service serving the static files in `benchmarks/ui/` — publishes host
-port 8040 on all interfaces (same listen rule as the engine on 8020): the
-GUI at the port root starts context/parallel benchmarks and renders the
-result metrics, and proxies the API paths to the backend on the same origin.
-With `NINFER_API_KEY` set, the API requires the same bearer / `x-api-key`
-(enter it in the GUI's API-key form); empty = open.
+port 8040 on all interfaces (`BENCH_HOST_PORT` in the root `.env`; same
+listen rule as the engine on 8020): the GUI at the port root starts
+benchmarks and renders the result metrics, and proxies the API paths to the
+backend on the same origin.
+
+Bench config lives in `benchmarks/.env` (copy `benchmarks/.env.example`;
+gitignored) — engine credential, run defaults, the API access key, the
+slider cap and the workload watermark. The root `.env` feeds the engines
+only. With `BENCH_ACCESS_KEY` set, the API requires that bearer /
+`x-api-key` (enter it in the GUI's API-key form); empty = open (trusted
+LAN). It is independent of the engine key — rotating the engine key does
+not lock you out of the bench API.
+
+Every run is one concurrency grid: `parallel_bench.py` (the service's
+runner) sweeps levels x contexts with warm-up + timed batches per combo and
+an optional prefix-cache probe (cold vs. warm TTFT at concurrency 1). The
+GUI's Run tab exposes the same knobs — dual-handle concurrency slider,
+context checkboxes (2^10–2^20), runs slider, warm-up / cache-probe
+toggles, freeform tags — plus a topology section (hostname / OS / GPU /
+engine chips, model multi-select) injected as run tags, and a
+projected-workload counter that warns above `BENCH_WORKLOAD_WATERMARK`
+(Start stays possible). The Results tab lists past runs with tag-parsed
+columns; clicking a row expands the per-model metric tables.
 
 ```sh
 curl -s 127.0.0.1:8040/status                       # idle/active + last run
-curl -s -X POST 127.0.0.1:8040/bench -d '{"suite": "parallel", "quick": true}' -H 'content-type: application/json'
+curl -s 127.0.0.1:8040/config                       # defaults, topology, watermark, models
+curl -s -X POST 127.0.0.1:8040/bench \
+     -d '{"levels": [1, 4], "contexts": [8192], "runs": 2, "cache_probe": true, "tags": ["smoke"]}' \
+     -H 'content-type: application/json'
 curl -s 127.0.0.1:8040/runs                         # run index, newest first
 curl -s 127.0.0.1:8040/runs/<id>                    # index entry + full report JSON
+curl -s 127.0.0.1:8040/metrics                      # Prometheus gauges, tagged per run
 ```
 
 Runs also work without the service, straight from the terminal (deps land in
 `.venv_download` via `setup.sh`):
 
 ```sh
-.venv_download/bin/python benchmarks/context_bench.py --help
-.venv_download/bin/python benchmarks/parallel_bench.py --help
+.venv_download/bin/python benchmarks/parallel_bench.py --help   # unified grid runner
+.venv_download/bin/python benchmarks/context_bench.py --help    # one-off context sweeps
 ```
 
 Results (report JSONs + `runs.jsonl` index) land in `benchmarks/results/`,
