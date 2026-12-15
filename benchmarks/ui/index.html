@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Bench</title>
+<link rel="stylesheet" href="vendor/nouislider.min.css">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -33,41 +34,48 @@
     <nav class="tabs" aria-label="Bench control">
       <div id="tabs" role="tablist">
         <button type="button" role="tab" data-t="run" aria-selected="true">Run</button>
-        <button type="button" role="tab" data-t="runs" aria-selected="false">Runs</button>
+        <button type="button" role="tab" data-t="results" aria-selected="false">Results</button>
       </div>
       <span class="grow"></span>
     </nav>
     <div class="body">
       <!-- start a benchmark -->
       <section class="pane" id="p-run" role="tabpanel">
-        <div class="suite" role="group" aria-label="Suite">
-          <button type="button" data-suite="context" aria-pressed="true">Context</button>
-          <button type="button" data-suite="parallel" aria-pressed="false">Parallel</button>
-        </div>
         <form id="start" class="form" autocomplete="off">
-          <div class="fields" id="f-context">
-            <label>Sizes <span class="u">(tokens, comma list)</span>
-              <input name="sizes" placeholder="1024,8192,32768,65536,131072,256000"></label>
-            <label>Runs <span class="u">(timed, per size)</span>
-              <input name="runs" type="number" min="1" placeholder="3"></label>
-            <label class="check"><input name="cached" type="checkbox"> cached seed</label>
+          <div class="fieldset">
+            <div class="fs-title">Workload</div>
+            <div class="field">
+              <label for="conc-slider">Concurrency <span class="u">min–max grid, step 1</span> <span class="val" id="conc-val"></span></label>
+              <div id="conc-slider" class="slider"></div>
+            </div>
+            <div class="field">
+              <span class="lbl">Contexts <span class="u">2^10 – 2^20 tokens</span></span>
+              <div class="checks" id="ctx-checks"></div>
+            </div>
+            <div class="field">
+              <label for="runs-slider">Runs <span class="u">timed batches per combo</span> <span class="val" id="runs-val"></span></label>
+              <div id="runs-slider" class="slider"></div>
+            </div>
+            <div class="field row-toggles">
+              <label class="check"><input name="warmup" type="checkbox"> warm-up</label>
+              <label class="check"><input name="cache_probe" type="checkbox"> cache probe</label>
+            </div>
+            <div class="field">
+              <label>Tags <span class="u">freeform, comma separated</span></label>
+              <input name="tags" placeholder="e.g. post-tune, nightly">
+            </div>
           </div>
-          <div class="fields" id="f-parallel" hidden>
-            <label>Levels <span class="u">(concurrency, comma list)</span>
-              <input name="levels" placeholder="1,2,4,8,16"></label>
-            <label>Contexts <span class="u">(tokens, comma list)</span>
-              <input name="contexts" placeholder="8192,32768,65536,131072"></label>
-            <label>Warm-up <span class="u">(batches per combo)</span>
-              <input name="warmup" type="number" min="0" placeholder="1"></label>
-            <label>Runs <span class="u">(timed batches per combo)</span>
-              <input name="runs" type="number" min="1" placeholder="3"></label>
+          <div class="fieldset">
+            <div class="fs-title">Topology <span class="u">injected as run tags</span></div>
+            <div class="chips" id="topo-chips"></div>
+            <div class="field">
+              <span class="lbl">Models <span class="u">selection is remembered</span></span>
+              <div class="checks" id="model-checks"></div>
+            </div>
           </div>
-          <div class="fields">
-            <label>Max tokens <span class="u">(per request)</span>
-              <input name="max_tokens" type="number" min="1" placeholder="256"></label>
-            <label>Tag <span class="u">(optional)</span>
-              <input name="tag" placeholder="e.g. post-tune"></label>
-            <label class="check"><input name="quick" type="checkbox"> quick</label>
+          <div class="row proj-row">
+            <span class="projected" id="projected" aria-live="polite"></span>
+            <span class="banner warn" id="watermark-warn" hidden></span>
           </div>
           <div class="row">
             <button type="submit" class="btn" id="go">Start</button>
@@ -77,13 +85,13 @@
       </section>
 
       <!-- stored runs + detail -->
-      <section class="pane" id="p-runs" role="tabpanel" hidden>
+      <section class="pane" id="p-results" role="tabpanel" hidden>
         <div class="row">
           <button type="button" class="btn ghost" id="refresh">Refresh</button>
-          <span class="msg" id="runs-msg" aria-live="polite"></span>
+          <span class="msg" id="results-msg" aria-live="polite"></span>
         </div>
-        <div class="tablewrap"><table id="runs-table">
-          <thead><tr><th>Run</th><th>Tag</th><th>State</th><th>Finished</th><th>Summary</th></tr></thead>
+        <div class="tablewrap"><table id="results-table">
+          <thead><tr><th>Date</th><th>State</th><th>Engine</th><th>Model(s)</th><th>Context(s)</th><th>Conc-lvls</th><th>Cache-wu</th><th>Hostname</th><th>OS</th><th>GPU</th><th>Other tags</th></tr></thead>
           <tbody></tbody>
         </table></div>
         <div id="detail" class="detail" hidden></div>
@@ -92,6 +100,7 @@
   </section>
 </main>
 
+<script src="vendor/nouislider.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

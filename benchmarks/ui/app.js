@@ -1,10 +1,18 @@
 // Bench GUI — talks to the headless bench API through the same origin
 // (nginx proxies /bench /runs /status /config /metrics to the backend).
-// Vanilla JS, no build step, no dependencies.
+// Vanilla JS; the only vendored dependency is noUiSlider (MIT, vendor/).
 
 const $ = (s) => document.querySelector(s);
 const KEY_STORE = "bench_api_key";
-let keyed = false;
+const MODEL_STORE = "bench_models_sel";
+// context enum: 2^10 .. 2^20 tokens
+const CONTEXTS = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576];
+let cfg = null;
+
+const esc = (s) => String(s == null || s === "" ? "—" : s)
+  .replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmt = (v, d = 1) => (v == null || Number.isNaN(+v) ? "-" : (+v).toFixed(d));
+const fmtCtx = (n) => (n >= 1048576 ? n / 1048576 + "M" : n >= 1024 ? n / 1024 + "K" : String(n));
 
 function api(path, opts = {}) {
   const key = localStorage.getItem(KEY_STORE) || "";
@@ -29,6 +37,7 @@ $("#auth").addEventListener("submit", (e) => {
 // ---------- header state ----------
 $("#host").textContent = location.host;
 
+let pollTimer = null;
 async function pollStatus() {
   try {
     const s = await api("status");
@@ -53,67 +62,218 @@ $("#tabs").addEventListener("click", (e) => {
   if (!b) return;
   for (const t of document.querySelectorAll("#tabs button")) t.setAttribute("aria-selected", String(t === b));
   $("#p-run").hidden = b.dataset.t !== "run";
-  $("#p-runs").hidden = b.dataset.t !== "runs";
-  if (b.dataset.t === "runs") loadRuns();
+  $("#p-results").hidden = b.dataset.t !== "results";
+  if (b.dataset.t === "results") loadResults();
 });
 
-// ---------- suite toggle ----------
-let suite = "context";
-document.querySelector(".suite").addEventListener("click", (e) => {
-  const b = e.target.closest("button[data-suite]");
-  if (!b) return;
-  suite = b.dataset.suite;
-  for (const x of document.querySelectorAll(".suite button")) x.setAttribute("aria-pressed", String(x === b));
-  $("#f-context").hidden = suite !== "context";
-  $("#f-parallel").hidden = suite !== "parallel";
-});
+// ---------- run form ----------
+let concSlider = null, runsSlider = null, syncConc = null, syncRuns = null;
 
-// ---------- start a run ----------
-const fmt = (v, d = 1) => (v == null || Number.isNaN(+v) ? "-" : (+v).toFixed(d));
+const selectedModels = () =>
+  [...document.querySelectorAll("#model-checks input:checked")].map((i) => i.value);
+
+// projected requests = models x contexts x sum(levels) x (runs + warmup)
+function projectedWorkload() {
+  if (!concSlider || !runsSlider) return 0;
+  const [lo, hi] = concSlider.get().map(Number);
+  const runs = Number(runsSlider.get());
+  const warm = $('[name="warmup"]').checked ? 1 : 0;
+  const nCtx = document.querySelectorAll("#ctx-checks input:checked").length;
+  const nMod = selectedModels().length || (cfg?.models?.length || 1);
+  let sum = 0;
+  for (let l = lo; l <= hi; l++) sum += l;
+  return nMod * nCtx * sum * (runs + warm);
+}
+
+function refreshProjection() {
+  const n = projectedWorkload();
+  $("#projected").textContent = n ? "projected ≈ " + n.toLocaleString() + " requests" : "";
+  const wm = cfg?.watermark;
+  const warn = $("#watermark-warn");
+  warn.hidden = !(wm && n > wm);
+  if (!warn.hidden) {
+    warn.textContent = "over the " + wm.toLocaleString() +
+      "-request watermark (BENCH_WORKLOAD_WATERMARK) — expect a long run";
+  }
+}
+
+function buildRunForm() {
+  const d = cfg?.defaults || {};
+  const maxLevels = cfg?.max_levels || 16;
+
+  // concurrency: dual-handle min..max grid, step 1
+  if (!concSlider) {
+    const def = (d.levels || []).map(Number).filter((n) => n >= 1 && n <= maxLevels);
+    concSlider = noUiSlider.create($("#conc-slider"), {
+      start: def.length ? [Math.min(...def), Math.max(...def)] : [1, Math.min(16, maxLevels)],
+      connect: true, step: 1, range: { min: 1, max: maxLevels },
+    });
+    syncConc = () => {
+      const [a, b] = concSlider.get().map(Number);
+      $("#conc-val").textContent = a === b ? String(a) : a + "–" + b;
+      refreshProjection();
+    };
+    for (const ev of ["slide", "set", "change"]) concSlider.on(ev, syncConc);
+  }
+  // runs: single-handle 1..8, step 1
+  if (!runsSlider) {
+    runsSlider = noUiSlider.create($("#runs-slider"), {
+      start: Math.min(8, Math.max(1, Number(d.runs) || 3)),
+      connect: true, step: 1, range: { min: 1, max: 8 },
+    });
+    syncRuns = () => {
+      $("#runs-val").textContent = String(Number(runsSlider.get()));
+      refreshProjection();
+    };
+    for (const ev of ["slide", "set", "change"]) runsSlider.on(ev, syncRuns);
+  }
+  syncConc(); syncRuns();
+
+  // context checkboxes, pre-checked from the server defaults
+  const ctxWrap = $("#ctx-checks");
+  ctxWrap.innerHTML = "";
+  const defCtx = new Set((d.contexts || []).map(Number));
+  for (const c of CONTEXTS) {
+    const l = document.createElement("label");
+    l.className = "check";
+    const i = document.createElement("input");
+    i.type = "checkbox"; i.value = c;
+    i.checked = defCtx.has(c);
+    i.addEventListener("change", refreshProjection);
+    l.append(i, document.createTextNode(fmtCtx(c)));
+    ctxWrap.appendChild(l);
+  }
+
+  // model multi-select: all on by default, last selection remembered
+  const modWrap = $("#model-checks");
+  modWrap.innerHTML = "";
+  const models = cfg?.models || [];
+  if (!models.length) {
+    modWrap.innerHTML = '<span class="dim">engine offline — no model list; a run will auto-detect models</span>';
+  } else {
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(MODEL_STORE)); } catch { /* ignore */ }
+    const on = new Set(Array.isArray(saved) ? saved : models);
+    for (const m of models) {
+      const l = document.createElement("label");
+      l.className = "check";
+      const i = document.createElement("input");
+      i.type = "checkbox"; i.value = m;
+      i.checked = on.has(m);
+      i.addEventListener("change", () => {
+        localStorage.setItem(MODEL_STORE, JSON.stringify(selectedModels()));
+        refreshProjection();
+      });
+      l.append(i, document.createTextNode(m));
+      modWrap.appendChild(l);
+    }
+  }
+
+  // fixed topology chips (read-only; injected as tags on submit)
+  const t = cfg?.topology || {};
+  const chipWrap = $("#topo-chips");
+  chipWrap.innerHTML = "";
+  for (const [k, v] of [["hostname", t.hostname], ["os", t.os], ["gpu", t.gpu], ["engine", t.engine]]) {
+    if (!v) continue;
+    const s = document.createElement("span");
+    s.className = "chip";
+    s.textContent = k + "=" + v;
+    chipWrap.appendChild(s);
+  }
+
+  refreshProjection();
+}
+
+$('[name="warmup"]').addEventListener("change", refreshProjection);
 
 $("#start").addEventListener("submit", (e) => {
   e.preventDefault();
-  const f = Object.fromEntries(new FormData(e.target).entries());
-  const body = { suite };
-  const list = (k) => (f[k] || "").split(",").map((x) => x.trim()).filter(Boolean).map(Number);
-  if (suite === "context") {
-    if (f.sizes) body.sizes = list("sizes");
-    body.cached = !!f.cached;
-  } else {
-    if (f.levels) body.levels = list("levels");
-    if (f.contexts) body.contexts = list("contexts");
-    if (f.warmup !== "") body.warmup = +f.warmup;
-  }
-  if (f.runs) body.runs = +f.runs;
-  if (f.max_tokens) body.max_tokens = +f.max_tokens;
-  if (f.tag) body.tag = f.tag.trim();
-  body.quick = !!f.quick;
   const msg = $("#msg");
   msg.className = "msg";
+  if (!concSlider) { msg.textContent = "config not loaded yet — try again"; msg.classList.add("err"); return; }
+  const [lo, hi] = concSlider.get().map(Number);
+  const levels = [];
+  for (let l = lo; l <= hi; l++) levels.push(l);
+  const contexts = [...e.target.querySelectorAll("#ctx-checks input:checked")].map((i) => +i.value);
+  const models = selectedModels();
+  // client-side mash-up: freeform tags + topology context as key=value tags
+  const tags = (e.target.elements.tags.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const t = cfg?.topology || {};
+  if (t.engine) tags.push("engine=" + t.engine);
+  if (t.hostname) tags.push("hostname=" + t.hostname);
+  if (t.os) tags.push("os=" + t.os);
+  if (t.gpu) tags.push("gpu=" + t.gpu);
+  for (const m of models) tags.push("model=" + m);
+  const body = {
+    levels, contexts,
+    runs: Number(runsSlider.get()),
+    warmup: e.target.elements.warmup.checked,
+    cache_probe: e.target.elements.cache_probe.checked,
+    models: models.length ? models : null,
+    tags,
+  };
   api("bench", { method: "POST", body: JSON.stringify(body) })
     .then((r) => {
-      msg.textContent = "Started " + r.id + " — watch the Runs tab.";
+      msg.textContent = "Started " + r.id + " — watch the Results tab.";
       msg.classList.add("ok");
       pollStatus();
     })
     .catch((err) => { msg.textContent = err.message; msg.classList.add("err"); });
 });
 
-// ---------- runs list ----------
-async function loadRuns() {
-  const msg = $("#runs-msg");
+// ---------- results list ----------
+function splitTags(tags) {
+  const known = { engine: "", hostname: "", os: "", gpu: "" };
+  const models = [];
+  const other = [];
+  for (const t of tags || []) {
+    const i = t.indexOf("=");
+    const k = i > 0 ? t.slice(0, i) : "";
+    const v = i > 0 ? t.slice(i + 1) : t;
+    if (k === "model") models.push(v);
+    else if (k in known) known[k] = v;
+    else other.push(t);
+  }
+  return { known, models, other };
+}
+
+function stateOf(r) {
+  const s = String(r.state || "").toLowerCase();
+  if (s.startsWith("done")) return { label: "done", cls: "state-done" };
+  if (s.startsWith("fail")) return { label: "error", cls: "state-failed" };
+  if (s.startsWith("run") || s.startsWith("start")) return { label: "in progress", cls: "state-running" };
+  return { label: r.state || "—", cls: "" };
+}
+
+const dateOf = (r) => {
+  const d = r.finished_at || r.started_at || "";
+  return d ? d.replace("T", " ").replace("_", " ").slice(0, 16) : r.id;
+};
+
+async function loadResults() {
+  const msg = $("#results-msg");
   try {
     const runs = await api("runs");
-    const tb = $("#runs-table tbody");
+    const tb = $("#results-table tbody");
     tb.innerHTML = "";
     if (!runs.length) { msg.textContent = "No stored runs yet."; return; }
     msg.textContent = "";
     for (const r of runs) {
+      const { known, models, other } = splitTags(r.tags);
+      const st = stateOf(r);
       const tr = document.createElement("tr");
-      const med = Object.entries(r.medians || {}).map(([c, v]) => `${c}: ${fmt(v.decode_tps)} t/s`).join(" · ");
-      tr.innerHTML = `<td>${r.id}</td><td>${r.tag || "-"}</td>` +
-        `<td class="state-${(r.state || "").split(" ")[0]}">${r.state}</td>` +
-        `<td>${r.finished_at || "-"}</td><td class="dim">${med || "-"}</td>`;
+      tr.innerHTML =
+        "<td>" + esc(dateOf(r)) + "</td>" +
+        '<td class="' + st.cls + '">' + esc(st.label) + "</td>" +
+        "<td>" + esc(known.engine) + "</td>" +
+        "<td>" + esc((r.models && r.models.length ? r.models : models).join(", ")) + "</td>" +
+        "<td>" + esc((r.contexts || []).map(fmtCtx).join(", ")) + "</td>" +
+        "<td>" + esc((r.levels || []).join(", ")) + "</td>" +
+        "<td>" + esc(r.warmup == null ? "" : r.warmup ? "on" : "off") + "</td>" +
+        "<td>" + esc(known.hostname) + "</td>" +
+        "<td>" + esc(known.os) + "</td>" +
+        "<td>" + esc(known.gpu) + "</td>" +
+        "<td>" + esc(other.join(", ")) + "</td>";
       tr.addEventListener("click", () => showDetail(r.id, tr));
       tb.appendChild(tr);
     }
@@ -122,18 +282,18 @@ async function loadRuns() {
   }
 }
 
-$("#refresh").addEventListener("click", loadRuns);
+$("#refresh").addEventListener("click", loadResults);
 
 // ---------- run detail (report metrics) ----------
 function table(cols, rows) {
   const t = document.createElement("table");
-  t.innerHTML = "<thead><tr>" + cols.map((c) => `<th>${c}</th>`).join("") + "</tr></thead><tbody>" +
-    rows.map((r) => "<tr>" + r.map((c) => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody>";
+  t.innerHTML = "<thead><tr>" + cols.map((c) => "<th>" + esc(c) + "</th>").join("") + "</tr></thead><tbody>" +
+    rows.map((r) => "<tr>" + r.map((c) => "<td>" + esc(c) + "</td>").join("") + "</tr>").join("") + "</tbody>";
   return t;
 }
 
 async function showDetail(id, tr) {
-  for (const x of document.querySelectorAll("#runs-table tbody tr")) x.classList.remove("sel");
+  for (const x of document.querySelectorAll("#results-table tbody tr")) x.classList.remove("sel");
   if (tr) tr.classList.add("sel");
   const d = $("#detail");
   d.hidden = false;
@@ -142,76 +302,89 @@ async function showDetail(id, tr) {
   try {
     data = await api("runs/" + encodeURIComponent(id));
   } catch (err) {
-    d.innerHTML = `<p class="meta">${err.message}</p>`;
+    d.innerHTML = "<p class='meta'>" + esc(err.message) + "</p>";
     return;
   }
   const e = data.entry || {};
   const rep = data.report;
   d.innerHTML = "";
   const h = document.createElement("h3");
-  h.textContent = e.id + (e.tag ? " · " + e.tag : "");
+  h.textContent = e.id + (e.tags && e.tags.length ? " · " + e.tags.join(", ") : "");
   d.appendChild(h);
   const meta = document.createElement("p");
   meta.className = "meta";
   meta.textContent = `state: ${e.state || "-"}   started: ${e.started_at || "-"}   finished: ${e.finished_at || "-"}   exit: ${e.exit_code ?? "-"}   report: ${e.report_file || "-"}`;
   d.appendChild(meta);
-  if (!rep) { d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: "No report JSON stored for this run." })); return; }
+  if (!rep) {
+    d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: "No report JSON stored for this run." }));
+    return;
+  }
 
-  if (Array.isArray(rep.runs)) {
-    // context suite: one row per timed run
-    d.appendChild(table(
-      ["Size", "Prompt", "Compl.", "TTFT s", "Prefill t/s", "Decode t/s", "E2E s", "Cached", "Note"],
-      rep.runs.map((r) => [r.size_label, r.prompt_tokens ?? "-", r.completion_tokens ?? "-",
-        fmt(r.ttft_s, 2), fmt(r.prefill_tps), fmt(r.decode_tps), fmt(r.e2e_s),
-        r.cached ? "yes" : "", r.note || ""])));
-    if (rep.notes) d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: rep.notes }));
-  } else if (Array.isArray(rep.models_detail)) {
-    // parallel suite: per model, per context, per concurrency level
-    for (const m of rep.models_detail) {
-      const h2 = document.createElement("h3");
-      h2.textContent = "Model: " + m.model;
-      d.appendChild(h2);
+  if (Array.isArray(rep.models_detail)) {
+    // unified grid report: one collapsible section per model, first expanded
+    rep.models_detail.forEach((m, i) => {
+      const head = document.createElement("h3");
+      head.className = "model-toggle" + (i ? " collapsed" : "");
+      head.textContent = "Model: " + m.model;
+      const body = document.createElement("div");
+      body.className = "model-body";
+      if (i) body.hidden = true;
+      head.addEventListener("click", () => {
+        body.hidden = !body.hidden;
+        head.classList.toggle("collapsed", body.hidden);
+      });
       const rows = [];
       for (const c of m.contexts || []) {
         for (const l of c.levels || []) {
-          (l.batches || []).forEach((b, i) => rows.push([
-            c.context, l.concurrency, i === 0 ? "warm" : "run " + i,
+          (l.batches || []).forEach((b, bi) => rows.push([
+            fmtCtx(c.context), l.concurrency, bi === 0 ? "warm" : "run " + bi,
             fmt(b.wall_s), b.requests, b.failed ?? 0, fmt(b.output_tps), fmt(b.total_tps),
             fmt(b.req_s, 2), fmt(b.ttft_p50_s, 2), fmt(b.e2e_p50_s, 2),
             fmt(b.decode_tps_mean), fmt(b.eff_concurrency, 2)]));
         }
       }
-      d.appendChild(table(
+      body.appendChild(table(
         ["Ctx", "Conc", "Batch", "Wall s", "Req", "Fail", "Out t/s", "Tot t/s", "Req/s", "TTFT p50", "E2E p50", "Dec t/s", "Eff conc"],
         rows));
-    }
-    if (rep.notes) d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: rep.notes }));
+      if (Array.isArray(m.cache_probe) && m.cache_probe.length) {
+        const cap = document.createElement("p");
+        cap.className = "meta";
+        cap.textContent = "cache probe (cold vs. warm prefix at concurrency 1):";
+        body.appendChild(cap);
+        body.appendChild(table(
+          ["Ctx", "Cold TTFT s", "Hit TTFT s", "Speedup"],
+          m.cache_probe.map((p) => [fmtCtx(p.context), fmt(p.cold_ttft_s, 3), fmt(p.hit_ttft_s, 3),
+            p.error || (p.speedup != null ? fmt(p.speedup, 2) + "×" : "")])));
+      }
+      d.appendChild(head);
+      d.appendChild(body);
+    });
+  } else if (Array.isArray(rep.runs)) {
+    // legacy context-suite report: one row per timed run
+    d.appendChild(table(
+      ["Size", "Prompt", "Compl.", "TTFT s", "Prefill t/s", "Decode t/s", "E2E s", "Cached", "Note"],
+      rep.runs.map((r) => [r.size_label, r.prompt_tokens ?? "-", r.completion_tokens ?? "-",
+        fmt(r.ttft_s, 2), fmt(r.prefill_tps), fmt(r.decode_tps), fmt(r.e2e_s),
+        r.cached ? "yes" : "", r.note || ""])));
   } else {
     d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: JSON.stringify(rep, null, 2).slice(0, 4000) }));
   }
+  if (rep.notes) d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: rep.notes }));
 }
 
 // ---------- boot ----------
 async function boot() {
   try {
-    const c = await api("config");
-    keyed = !!c.keyed;
-    $("#keyed").hidden = !keyed;
-    if (keyed && !localStorage.getItem(KEY_STORE)) showAuth();
-  } catch { keyed = true; showAuth(); }
-  // prefill placeholders from effective config
-  try {
-    const c = await api("config");
-    const f = $("#start");
-    if (c.default_sizes) f.sizes.placeholder = c.default_sizes;
-    if (c.default_levels) f.levels.placeholder = c.default_levels;
-    if (c.default_contexts) f.contexts.placeholder = c.default_contexts;
-    if (c.default_warmup) f.warmup.placeholder = c.default_warmup;
-    if (c.default_runs) { f.runs.placeholder = c.default_runs; }
-    if (c.default_max_tokens) f.max_tokens.placeholder = c.default_max_tokens;
-    $("#model").textContent = "bench · " + (c.base_url || "");
-  } catch { /* offline */ }
+    cfg = await api("config");
+    $("#keyed").hidden = !cfg.keyed;
+    if (cfg.keyed && !localStorage.getItem(KEY_STORE)) showAuth();
+    $("#model").textContent = "bench · " + (cfg.base_url || "");
+  } catch {
+    cfg = null;
+    $("#model").textContent = "bench";
+  }
+  buildRunForm();
   pollStatus();
-  setInterval(pollStatus, 5000);
+  if (!pollTimer) pollTimer = setInterval(pollStatus, 5000);
 }
 boot();
