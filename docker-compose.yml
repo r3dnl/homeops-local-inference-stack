@@ -266,7 +266,11 @@ services:
         if [ -n "$${NINFER_API_KEY}" ]; then
           exec basalt serve --config /data/basalt_config.json --host 0.0.0.0 --api-key "$${NINFER_API_KEY}"
         else
-          exec basalt serve --config /data/basalt_config.json --host 0.0.0.0
+          # --allowed-host basalt: the bench service calls the engine over the
+          # docker network (Host: basalt:8080); the DNS-rebinding check would
+          # 403 that name. Harmless when a key is set (check skipped), so it
+          # lives on the open-endpoint branch only.
+          exec basalt serve --config /data/basalt_config.json --host 0.0.0.0 --allowed-host basalt
         fi
 
   # On-demand benchmark control service (benchmarks/) — terminal-only:
