@@ -67,7 +67,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SIZES = [1024, 8192, 32768, 65536, 131072, 256000]
-MAX_MODEL_LEN = 262144  # --max-model-len in docker-compose.yml
+# --max-model-len in docker-compose.yml; BENCH_MAX_MODEL_LEN overrides for
+# long-context test runs where the engine was started with a bigger one.
+MAX_MODEL_LEN = int(os.environ.get("BENCH_MAX_MODEL_LEN", 0)) or 262144
 
 # Base instruction; the padded corpus is prepended to this.
 # Long controlled completion (READY x 250 ~ 250 tokens): with the default
@@ -102,9 +104,9 @@ BASE_PARAGRAPHS = [
     "separate host port and forwards to the model server using a bearer token kept "
     "only in the process environment of the stack.",
 ]
-# ~4.1M chars ≈ 1.1M tokens — comfortably more than the largest context
-# target (256K), so the per-run rotating window can never be truncated.
-CORPUS = " ".join(BASE_PARAGRAPHS * 3000)
+# ~6.5M chars ≈ 1.5M tokens — covers the largest context target (1M in the
+# long-context test runs), so the per-run rotating window is never truncated.
+CORPUS = " ".join(BASE_PARAGRAPHS * 6000)
 
 
 def load_env_file(path: Path) -> dict:
