@@ -279,13 +279,14 @@ services:
   # On-demand benchmark control service (benchmarks/) — headless REST API,
   # internal-only on the docker network; the bench-ui service next to it is
   # what publishes the host port (8040) and serves the static GUI. Idle-safe:
-  # autostarts with the stack but touches the GPU only while a run is in
-  # flight — it just issues OpenAI-API requests to the engine over the docker
-  # network. Runs benchmarks/context_bench.py or parallel_bench.py as a
-  # subprocess (single-flight). API: GET /status, POST /bench, GET /runs,
-  # GET /metrics (see benchmarks/server.py docstring; OpenAPI docs at /docs).
-  # When NINFER_API_KEY is set, BENCH_ACCESS_KEY makes the API require the
-  # same bearer / x-api-key as the engine endpoint on 8020.
+  # autostarts with the stack and never runs GPU compute — the device
+  # reservation exists only so nvidia-smi can report the GPU in the run
+  # topology. All bench config except BENCH_BASE_URL comes from
+  # benchmarks/.env via env_file (optional when missing); the root .env
+  # feeds the engines only. Runs benchmarks/context_bench.py or
+  # parallel_bench.py as a subprocess (single-flight). API: GET /status,
+  # POST /bench, GET /runs, GET /metrics (see benchmarks/server.py docstring;
+  # OpenAPI docs at /docs).
   bench:
     profiles: ["ninfer"]
     build:
@@ -293,23 +294,32 @@ services:
       dockerfile: benchmarks/Dockerfile
     container_name: bench
     restart: "unless-stopped"
+    # Optional file: a missing benchmarks/.env just means built-in defaults.
+    env_file:
+      - path: ./benchmarks/.env
+        required: false
     environment:
-      # Engine endpoint on the docker network (no host port involved)
+      # Engine endpoint on the docker network (no host port involved);
+      # wins over env_file per compose precedence.
       - BENCH_BASE_URL=http://ninfer:8080
-      # The suite needs some credential; with NINFER_API_KEY unset the
-      # keyless endpoint accepts any non-empty bearer placeholder
-      - BENCH_API_KEY=${NINFER_API_KEY:-no-key}
-      # Guards the bench API itself (empty = open, same rule as 8020)
-      - BENCH_ACCESS_KEY=${NINFER_API_KEY:-}
-      - BENCH_MODEL=${SERVED_MODEL_NAME:-qwen3.8-27b}
-      - BENCH_TIMEOUT_S=${BENCH_TIMEOUT_S:-600}
     volumes:
+      # Host identity for the run topology tag (the container's own
+      # hostname would just be "bench")
+      - /etc/hostname:/etc/hostname:ro
       # Tokenizer files for token-accurate padding (setup.sh downloads just
       # the tokenizer into this dir)
       - ${MODEL_DIR:-./models}/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
       # Benchmark results: run reports + run index, shared with local runs
       # (host-side files under benchmarks/results/, gitignored)
       - ./benchmarks/results:/app/benchmarks/results
+    # nvidia-smi for the topology tag only — no GPU compute in this container
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1 # single GPU
+              capabilities: [gpu]
     depends_on:
       - ninfer
 
@@ -346,16 +356,22 @@ services:
       dockerfile: benchmarks/Dockerfile
     container_name: bench-basalt
     restart: "unless-stopped"
+    env_file:
+      - path: ./benchmarks/.env
+        required: false
     environment:
       - BENCH_BASE_URL=http://basalt:8080
-      - BENCH_API_KEY=${NINFER_API_KEY:-no-key}
-      # Guards the bench API itself (empty = open, same rule as 8020)
-      - BENCH_ACCESS_KEY=${NINFER_API_KEY:-}
-      - BENCH_MODEL=${SERVED_MODEL_NAME:-qwen3.8-27b}
-      - BENCH_TIMEOUT_S=${BENCH_TIMEOUT_S:-600}
     volumes:
+      - /etc/hostname:/etc/hostname:ro
       - ${MODEL_DIR:-./models}/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
       - ./benchmarks/results:/app/benchmarks/results
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1 # single GPU
+              capabilities: [gpu]
     depends_on:
       - basalt
 

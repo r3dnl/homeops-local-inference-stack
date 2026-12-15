@@ -26,17 +26,16 @@ in .venv_download/ in this repo):
     .venv_download/bin/python benchmarks/parallel_bench.py [options]
 
 Environment (every BENCH_* key is read from the process environment first,
-then from the repo .env — process env wins):
+then from benchmarks/.env — process env wins; see benchmarks/.env.example):
   BENCH_BASE_URL    endpoint, default http://localhost:8020
-  BENCH_API_KEY     bearer key (default: NINFER_API_KEY from .env)
+  BENCH_API_KEY     bearer key for the engine endpoint
   BENCH_BASIC_AUTH  "user:pass" — use instead of the API key (caddy
                     gateway on 8030: METRICS_USER / METRICS_PASSWORD)
   BENCH_MODEL       served model name(s), comma list. Default (unset): the
                     models are discovered from GET /v1/models at
                     BENCH_BASE_URL and the whole suite runs against every
                     model online. Only when the endpoint cannot be reached
-                    does it fall back to SERVED_MODEL_NAME from .env,
-                    then qwen3.8-27b.
+                    does it fall back to qwen3.8-27b.
   BENCH_LEVELS      comma list of concurrency levels, default 1,2,4,8,16
   BENCH_CONTEXTS    comma list of prompt context sizes in tokens, default
                    8192,32768,65536,131072 — one (context, level) sweep per
@@ -72,6 +71,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from context_bench import (
+    APP_ROOT,
     MAX_MODEL_LEN,
     REPO_ROOT,
     detect_tokenizer,
@@ -400,15 +400,15 @@ def main():
                          "1 timed batch (sanity check)")
     args = ap.parse_args()
 
-    env_file = load_env_file(REPO_ROOT / ".env")
+    env_file = load_env_file(APP_ROOT / ".env")
 
     def cfg(key: str, default: str | None = None) -> str | None:
-        """Process env wins; then the repo .env; then the default."""
+        """Process env wins; then benchmarks/.env; then the default."""
         return os.environ.get(key) or env_file.get(key) or default
 
     base_url = cfg("BENCH_BASE_URL", "http://localhost:8020")
     basic = cfg("BENCH_BASIC_AUTH")
-    api_key = os.environ.get("BENCH_API_KEY") or env_file.get("NINFER_API_KEY", "")
+    api_key = cfg("BENCH_API_KEY", "")
     timeout_s = float(cfg("BENCH_TIMEOUT_S", "600"))
     contexts_raw = cfg("BENCH_CONTEXTS", ",".join(str(c) for c in DEFAULT_CONTEXTS))
     try:
@@ -441,7 +441,7 @@ def main():
             f"{user}:{pw}".encode()).decode()
     elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
-    # Keyless endpoint (NINFER_API_KEY empty): the engine enforces no auth
+    # Keyless endpoint (BENCH_API_KEY empty): the engine enforces no auth
     # at all, so an empty header set is valid here.
     header_note = ("basic-auth (gateway)" if basic
                    else "bearer api-key" if api_key
@@ -453,8 +453,7 @@ def main():
         models = [{"id": m, "max_model_len": None} for m in wanted]
         model_note = "explicit"
     else:
-        models = discover_models(base_url, headers, timeout_s,
-                                 env_file.get("SERVED_MODEL_NAME") or "qwen3.8-27b")
+        models = discover_models(base_url, headers, timeout_s, "qwen3.8-27b")
         model_note = "discovered via /v1/models"
 
     # static suite parameters (the per-model sweep clamps contexts to that

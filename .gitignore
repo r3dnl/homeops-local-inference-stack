@@ -11,6 +11,9 @@ __pycache__/
 
 # Local secrets / per-machine configuration
 .env
+# The example file is meant to be tracked; a global ignore (.env.*)
+# would otherwise swallow it.
+!benchmarks/.env.example
 
 # Benchmark run artifacts (machine-specific; host and bench container
 # both write here)
