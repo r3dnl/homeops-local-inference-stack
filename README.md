@@ -1,5 +1,15 @@
 # My local inference compose stack for Ninfer/Infernix/Basalt on RTX5090
 
+## Background
+**Context:** for my local agentic software engineering AI, I test and switch inference engine & models quite a lot. This project standardizes how I do this:
+- a `switch.sh` that makes it easy to switch engine / model
+- a `setup.sh` script that standardizes how to download and build
+- docker compose stack -> makes it easier to switch, and makes build-/runtime dependencies manageable
+- standardized way to set environment variables, how to store the models
+- benchmark tool with standardized runs for comparing before / after
+- if a new backend / model emerges, I simply ask my AI agent to investigate, recommend and (if positive) merge into this stack
+
+## Status Quo
 A minimal local inference stack: one GPU, three switchable engines —
 [NInfer](https://github.com/Neroued/ninfer),
 [Infernix](https://github.com/Wallawalla47/Infernix) and the
