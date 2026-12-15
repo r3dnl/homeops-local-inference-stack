@@ -35,6 +35,7 @@
       <div id="tabs" role="tablist">
         <button type="button" role="tab" data-t="run" aria-selected="true">Run</button>
         <button type="button" role="tab" data-t="results" aria-selected="false">Results</button>
+        <button type="button" role="tab" data-t="compare" aria-selected="false">Compare</button>
       </div>
       <span class="grow"></span>
     </nav>
@@ -95,6 +96,78 @@
           <tbody></tbody>
         </table></div>
         <div id="detail" class="detail" hidden></div>
+      </section>
+
+      <!-- compare: filter runs, chart metrics -->
+      <section class="pane" id="p-compare" role="tabpanel" hidden>
+        <div class="cmp-grid">
+          <div class="fieldset cmp-side">
+            <div class="fs-title">Runs <span class="u">multi-select</span></div>
+            <div class="row">
+              <button type="button" class="btn ghost sm" id="cmp-all">All</button>
+              <button type="button" class="btn ghost sm" id="cmp-none">None</button>
+            </div>
+            <div class="checks cmp-runs" id="cmp-runs"></div>
+            <div class="fs-title">Load ranges</div>
+            <div class="field">
+              <label for="cmp-conc">Concurrency <span class="val" id="cmp-conc-val"></span></label>
+              <div id="cmp-conc" class="slider"></div>
+            </div>
+            <div class="field">
+              <label for="cmp-ctx">Contexts <span class="val" id="cmp-ctx-val"></span></label>
+              <div id="cmp-ctx" class="slider"></div>
+            </div>
+            <div class="field row-toggles">
+              <label>Warm-up
+                <select id="cmp-warmup">
+                  <option value="any">any</option>
+                  <option value="on">on</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+              <label>Cache probe
+                <select id="cmp-probe-f">
+                  <option value="any">any</option>
+                  <option value="yes">with data</option>
+                  <option value="no">without</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <div class="cmp-main">
+            <div class="row cmp-toolbar">
+              <label>Metric <select id="cmp-metric"></select></label>
+              <label>X axis
+                <select id="cmp-x">
+                  <option value="conc">concurrency</option>
+                  <option value="ctx">context</option>
+                </select>
+              </label>
+              <label>Series
+                <select id="cmp-group">
+                  <option value="model-engine">model × engine</option>
+                  <option value="run">run</option>
+                  <option value="model">model</option>
+                </select>
+              </label>
+              <span class="grow"></span>
+              <button type="button" class="btn ghost sm" id="cmp-refresh">Refresh</button>
+            </div>
+            <div class="fieldset">
+              <div id="cmp-chart" class="cmp-chart" aria-live="polite"></div>
+              <div class="chips" id="cmp-legend"></div>
+            </div>
+            <div class="fieldset" id="cmp-summary-wrap" hidden>
+              <div class="fs-title">What was measured <span class="u">selected runs</span></div>
+              <div class="tablewrap" id="cmp-summary"></div>
+            </div>
+            <div class="fieldset" id="cmp-probe-wrap" hidden>
+              <div class="fs-title">Cache probe <span class="u">cold vs warm prefix TTFT at concurrency 1</span></div>
+              <div class="tablewrap" id="cmp-probe-table"></div>
+            </div>
+            <span class="msg" id="cmp-msg" aria-live="polite"></span>
+          </div>
+        </div>
       </section>
     </div>
   </section>

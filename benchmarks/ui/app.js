@@ -63,7 +63,9 @@ $("#tabs").addEventListener("click", (e) => {
   for (const t of document.querySelectorAll("#tabs button")) t.setAttribute("aria-selected", String(t === b));
   $("#p-run").hidden = b.dataset.t !== "run";
   $("#p-results").hidden = b.dataset.t !== "results";
+  $("#p-compare").hidden = b.dataset.t !== "compare";
   if (b.dataset.t === "results") loadResults();
+  if (b.dataset.t === "compare") loadCompare(false);
 });
 
 // ---------- run form ----------
@@ -371,6 +373,279 @@ async function showDetail(id, tr) {
   }
   if (rep.notes) d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: rep.notes }));
 }
+
+// ---------- compare ----------
+const CMP_METRICS = [
+  ["output_tps", "Output t/s"],
+  ["total_tps", "Total t/s"],
+  ["req_s", "Req/s"],
+  ["ttft_p50_s", "TTFT p50 (s)"],
+  ["e2e_p50_s", "E2E p50 (s)"],
+  ["decode_tps_mean", "Decode t/s"],
+  ["eff_concurrency", "Eff. concurrency"],
+  ["wall_s", "Wall (s)"],
+  ["failed", "Failed requests"],
+];
+const CMP_COLORS = ["#F2662B", "#A3B84B", "#E9C341", "#D93A5B", "#6E9CC9", "#FFB547", "#9C6ADE", "#4FC3F7", "#7BD88F", "#F48FB1"];
+let cmpData = null;           // {index: run[], details: Map<id, report|null>}
+let cmpSliders = null;        // {conc, ctx|null}
+let cmpCtxValues = [];        // sorted observed contexts
+let cmpSelected = new Set();  // selected run ids
+
+$("#cmp-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+
+async function loadCompare(force) {
+  const msg = $("#cmp-msg");
+  msg.textContent = ""; msg.className = "msg";
+  try {
+    if (force || !cmpData) {
+      msg.textContent = "Loading…";
+      const index = await api("runs");
+      const details = new Map();
+      await Promise.all(index.map(async (r) => {
+        try { details.set(r.id, (await api("runs/" + encodeURIComponent(r.id))).report || null); }
+        catch { details.set(r.id, null); }
+      }));
+      cmpData = { index, details };
+      cmpSelected = new Set(index.map((r) => r.id));
+      msg.textContent = "";
+    }
+    cmpBuildSliders();
+    cmpRender();
+  } catch (err) {
+    if (err.message !== "unauthorized") { msg.textContent = err.message; msg.classList.add("err"); }
+  }
+}
+
+function cmpRunPasses(r) {
+  const wu = $("#cmp-warmup").value, pb = $("#cmp-probe-f").value;
+  if (wu === "on" && !r.warmup) return false;
+  if (wu === "off" && r.warmup) return false;
+  if (pb !== "any") {
+    const rep = cmpData.details.get(r.id);
+    const has = !!(rep && Array.isArray(rep.models_detail)
+      && rep.models_detail.some((m) => Array.isArray(m.cache_probe) && m.cache_probe.length));
+    if ((pb === "yes") !== has) return false;
+  }
+  return true;
+}
+
+function cmpRenderRunList() {
+  const host = $("#cmp-runs");
+  host.innerHTML = "";
+  for (const r of cmpData.index) {
+    const pass = cmpRunPasses(r);
+    const l = document.createElement("label");
+    l.className = "check" + (pass ? "" : " dim");
+    const i = document.createElement("input");
+    i.type = "checkbox"; i.value = r.id; i.checked = cmpSelected.has(r.id);
+    i.addEventListener("change", () => {
+      if (i.checked) cmpSelected.add(r.id); else cmpSelected.delete(r.id);
+      cmpRender();
+    });
+    const { known, models } = splitTags(r.tags);
+    const st = stateOf(r);
+    l.append(i, document.createTextNode(
+      `${dateOf(r)} · ${known.engine || "—"} · ${(r.models && r.models.length ? r.models : models).join(", ") || "—"}`));
+    l.title = st.label + (pass ? "" : " (filtered out)");
+    host.appendChild(l);
+  }
+  if (!cmpData.index.length) host.innerHTML = '<span class="dim">No stored runs yet.</span>';
+}
+
+function cmpBuildSliders() {
+  const levels = [], ctxs = new Set();
+  for (const r of cmpData.index) {
+    for (const l of r.levels || []) levels.push(+l);
+    for (const c of r.contexts || []) ctxs.add(+c);
+  }
+  cmpCtxValues = [...ctxs].sort((a, b) => a - b);
+  if (cmpSliders) {
+    cmpSliders.conc.destroy();
+    if (cmpSliders.ctx) cmpSliders.ctx.destroy();
+    cmpSliders = null;
+  }
+  $("#cmp-conc").innerHTML = ""; $("#cmp-ctx").innerHTML = "";
+  let lo = levels.length ? Math.min(...levels) : 1;
+  let hi = levels.length ? Math.max(...levels) : 16;
+  if (hi <= lo) hi = lo + 1;
+  const conc = noUiSlider.create($("#cmp-conc"), { start: [lo, hi], connect: true, step: 1, range: { min: lo, max: hi } });
+  cmpSliders = { conc, ctx: null };
+  const syncConc = () => {
+    const [a, b] = conc.get().map(Number);
+    $("#cmp-conc-val").textContent = a === b ? String(a) : a + "–" + b;
+    cmpRenderCharts();
+  };
+  for (const ev of ["slide", "change"]) conc.on(ev, syncConc);
+  const ctxField = $("#cmp-ctx").closest(".field");
+  if (cmpCtxValues.length > 1) {
+    ctxField.hidden = false;
+    const ctx = noUiSlider.create($("#cmp-ctx"), {
+      start: [0, cmpCtxValues.length - 1], connect: true, step: 1, range: { min: 0, max: cmpCtxValues.length - 1 },
+    });
+    cmpSliders.ctx = ctx;
+    const syncCtx = () => {
+      const [a, b] = ctx.get().map(Number);
+      $("#cmp-ctx-val").textContent = a === b ? fmtCtx(cmpCtxValues[a]) : fmtCtx(cmpCtxValues[a]) + "–" + fmtCtx(cmpCtxValues[b]);
+      cmpRenderCharts();
+    };
+    for (const ev of ["slide", "change"]) ctx.on(ev, syncCtx);
+  } else {
+    ctxField.hidden = true;
+    $("#cmp-ctx-val").textContent = cmpCtxValues.length ? fmtCtx(cmpCtxValues[0]) : "";
+  }
+  syncConc();
+}
+
+function cmpPoints(runs) {
+  const metric = $("#cmp-metric").value;
+  const xMode = $("#cmp-x").value;
+  const group = $("#cmp-group").value;
+  const concRange = cmpSliders && cmpSliders.conc ? cmpSliders.conc.get().map(Number) : [0, Infinity];
+  const ctxRange = cmpSliders && cmpSliders.ctx ? cmpSliders.ctx.get().map(Number) : [0, cmpCtxValues.length - 1];
+  const ctxLo = cmpCtxValues.length ? cmpCtxValues[Math.min(ctxRange[0], cmpCtxValues.length - 1)] : -Infinity;
+  const ctxHi = cmpCtxValues.length ? cmpCtxValues[Math.min(ctxRange[1], cmpCtxValues.length - 1)] : Infinity;
+  const series = new Map();
+  for (const r of runs) {
+    const rep = cmpData.details.get(r.id);
+    if (!rep || !Array.isArray(rep.models_detail)) continue; // legacy runs have no grid
+    const { known } = splitTags(r.tags);
+    const engine = known.engine || "—";
+    const when = dateOf(r);
+    for (const m of rep.models_detail) {
+      const key = group === "run" ? `${when} · ${engine}` : group === "model" ? m.model : `${m.model} @ ${engine}`;
+      for (const c of m.contexts || []) {
+        if (+c.context < ctxLo || +c.context > ctxHi) continue;
+        for (const l of c.levels || []) {
+          if (+l.concurrency < concRange[0] || +l.concurrency > concRange[1]) continue;
+          for (const b of l.batches || []) {
+            const yv = b[metric];
+            if (yv == null || Number.isNaN(+yv)) continue;
+            const xv = xMode === "ctx" ? +c.context : +l.concurrency;
+            if (!series.has(key)) series.set(key, new Map());
+            const sm = series.get(key);
+            if (!sm.has(xv)) sm.set(xv, []);
+            sm.get(xv).push(+yv);
+          }
+        }
+      }
+    }
+  }
+  return series;
+}
+
+function cmpDrawChart(series, xMode) {
+  const host = $("#cmp-chart"), legend = $("#cmp-legend");
+  host.innerHTML = ""; legend.innerHTML = "";
+  if (!series.size) {
+    host.innerHTML = '<p class="dim">No concurrency-grid data for the current selection. '
+      + "Legacy context-suite runs carry no grid and cannot be charted here.</p>";
+    return;
+  }
+  const data = [...series.entries()].map(([key, sm], i) => ({
+    key, color: CMP_COLORS[i % CMP_COLORS.length],
+    pts: [...sm.entries()]
+      .map(([x, vs]) => ({ x, y: vs.reduce((a, b) => a + b, 0) / vs.length, n: vs.length }))
+      .sort((a, b) => a.x - b.x),
+  }));
+  const xs = [...new Set(data.flatMap((d) => d.pts.map((p) => p.x)))].sort((a, b) => a - b);
+  const xAt = new Map(xs.map((v, i) => [v, i]));
+  const W = 720, H = 330, L = 62, R = 14, T = 14, B = 42;
+  const iw = W - L - R, ih = H - T - B;
+  const ymax = Math.max(...data.flatMap((d) => d.pts.map((p) => p.y)), 0);
+  const y = (v) => T + ih - (v / (ymax || 1)) * ih;
+  const x = (i) => L + (xs.length === 1 ? iw / 2 : (i / (xs.length - 1)) * iw);
+  const lab = (v) => (xMode === "ctx" ? fmtCtx(v) : String(v));
+  const svg = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="benchmark metric chart">`];
+  for (let g = 0; g <= 4; g++) {
+    const v = (ymax / 4) * g, yy = y(v);
+    svg.push(`<line x1="${L}" y1="${yy.toFixed(1)}" x2="${W - R}" y2="${yy.toFixed(1)}" stroke="var(--line-soft)"/>`);
+    svg.push(`<text x="${L - 8}" y="${(yy + 4).toFixed(1)}" text-anchor="end" class="tick">${fmt(v, ymax >= 100 ? 0 : 1)}</text>`);
+  }
+  const step = Math.ceil(xs.length / 12);
+  xs.forEach((v, i) => {
+    if (i % step) return;
+    svg.push(`<text x="${x(i).toFixed(1)}" y="${H - B + 18}" text-anchor="middle" class="tick">${esc(lab(v))}</text>`);
+  });
+  svg.push(`<text x="${(L + iw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" class="tick">${xMode === "ctx" ? "context (tokens)" : "concurrency"}</text>`);
+  for (const d of data) {
+    svg.push(`<polyline points="${d.pts.map((p) => `${x(xAt.get(p.x)).toFixed(1)},${y(p.y).toFixed(1)}`).join(" ")}" fill="none" stroke="${d.color}" stroke-width="2"/>`);
+    for (const p of d.pts) {
+      svg.push(`<circle cx="${x(xAt.get(p.x)).toFixed(1)}" cy="${y(p.y).toFixed(1)}" r="3" fill="${d.color}">` +
+        `<title>${esc(d.key)} — ${esc(lab(p.x))}: ${fmt(p.y, 2)} (mean of ${p.n} batch${p.n === 1 ? "" : "es"})</title></circle>`);
+    }
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.innerHTML = `<span class="sw" style="background:${d.color}"></span>${esc(d.key)}`;
+    legend.appendChild(chip);
+  }
+  svg.push("</svg>");
+  host.innerHTML = svg.join("");
+}
+
+function cmpRenderSummary(runs) {
+  const wrap = $("#cmp-summary-wrap"), host = $("#cmp-summary");
+  if (!runs.length) { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  host.innerHTML = "";
+  host.appendChild(table(
+    ["Run", "State", "Engine", "Model(s)", "Contexts", "Conc-lvls", "Warm-up", "Probe", "Grid"],
+    runs.map((r) => {
+      const rep = cmpData.details.get(r.id);
+      const { known, models } = splitTags(r.tags);
+      const st = stateOf(r);
+      const probe = rep && Array.isArray(rep.models_detail)
+        ? rep.models_detail.reduce((n, m) => n + (m.cache_probe || []).filter((p) => !p.error).length, 0) : 0;
+      return [dateOf(r), st.label, known.engine || "—",
+        (r.models && r.models.length ? r.models : models).join(", ") || "—",
+        (r.contexts || []).map(fmtCtx).join(", ") || "—", (r.levels || []).join(", ") || "—",
+        r.warmup == null ? "—" : r.warmup ? "on" : "off", probe || "—",
+        rep && Array.isArray(rep.models_detail) ? "yes" : "no"];
+    })));
+}
+
+function cmpRenderProbe(runs) {
+  const wrap = $("#cmp-probe-wrap"), host = $("#cmp-probe-table");
+  const rows = [];
+  for (const r of runs) {
+    const rep = cmpData.details.get(r.id);
+    if (!rep || !Array.isArray(rep.models_detail)) continue;
+    const { known } = splitTags(r.tags);
+    for (const m of rep.models_detail) for (const p of m.cache_probe || []) {
+      rows.push([dateOf(r), known.engine || "—", m.model, fmtCtx(p.context),
+        p.error ? "error: " + p.error : fmt(p.cold_ttft_s, 3),
+        p.error ? "" : fmt(p.hit_ttft_s, 3),
+        p.error ? "" : p.speedup != null ? fmt(p.speedup, 2) + "×" : ""]);
+    }
+  }
+  if (!rows.length) { wrap.hidden = true; return; }
+  wrap.hidden = false;
+  host.innerHTML = "";
+  host.appendChild(table(["Run", "Engine", "Model", "Ctx", "Cold TTFT s", "Hit TTFT s", "Speedup"], rows));
+}
+
+function cmpRenderCharts() {
+  if (!cmpData) return;
+  const runs = cmpData.index.filter((r) => cmpSelected.has(r.id) && cmpRunPasses(r));
+  cmpDrawChart(cmpPoints(runs), $("#cmp-x").value);
+  cmpRenderSummary(runs);
+  cmpRenderProbe(runs);
+}
+
+function cmpRender() {
+  if (!cmpData) return;
+  cmpRenderRunList();
+  cmpRenderCharts();
+}
+
+for (const id of ["#cmp-warmup", "#cmp-probe-f", "#cmp-metric", "#cmp-x", "#cmp-group"])
+  $(id).addEventListener("change", cmpRender);
+$("#cmp-refresh").addEventListener("click", () => loadCompare(true));
+$("#cmp-all").addEventListener("click", () => {
+  for (const r of cmpData.index) cmpSelected.add(r.id);
+  cmpRender();
+});
+$("#cmp-none").addEventListener("click", () => { cmpSelected.clear(); cmpRender(); });
 
 // ---------- boot ----------
 async function boot() {
