@@ -1,20 +1,28 @@
 """On-demand benchmark control service for the Qwen3.8-27B inference stack.
 
-Runs benchmarks/context_bench.py as a subprocess, then exposes:
+Runs benchmarks/context_bench.py or benchmarks/parallel_bench.py as a
+subprocess, then exposes:
 
-  GET  /docs              OpenAPI docs (headless REST API; the Streamlit
-                          control UI is a separate service hitting this API)
-  GET  /config            effective benchmark options
+  GET  /docs              OpenAPI docs (headless REST API; the GUI is a
+                          separate decoupled frontend hitting this API)
+  GET  /config            effective benchmark options (+ "keyed": whether
+                          an API key is required on this service)
   GET  /status            active-run state + last result summary
-  POST /bench             start a run  body: {quick?, cached?, sizes?,
-                          runs?, max_tokens?, tag?}
+  POST /bench             start a run  body: {suite?: "context"|"parallel",
+                          quick?, cached?, sizes?, levels?, contexts?,
+                          warmup?, runs?, max_tokens?, tag?}
   GET  /runs              run index (all stored runs, incl. local ones,
                           newest first)
+  GET  /runs/{run_id}     stored run: index entry + full report JSON
   POST /runs/select       {"run": "<id>"} — pick the run the dashboard
                           table shows (bench_selected_ctx_value)
   GET  /bench             runs started by this process, newest first
   GET  /bench/{run_id}   state + report of one run
   GET  /metrics           Prometheus text (per-run + selected-run series)
+
+Auth: when BENCH_ACCESS_KEY is non-empty every endpoint except /docs and
+/openapi.json requires "Authorization: Bearer <key>" or "x-api-key: <key>"
+(same rule as the basalt inference endpoint on 8020). Empty = open.
 
 Idle-safe: the container autostarts with the stack but touches the GPU
 only while a run is in flight. Single-flight: one run at a time.
@@ -29,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import statistics
 import subprocess
 import sys
@@ -36,15 +45,20 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import PlainTextResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, Field
 
 APP_ROOT = Path(__file__).resolve().parent          # <repo>/benchmarks (or /app/benchmarks)
 REPO_ROOT = APP_ROOT.parent
 SUITE = REPO_ROOT / "benchmarks" / "context_bench.py"
+SUITE_PARALLEL = REPO_ROOT / "benchmarks" / "parallel_bench.py"
+SUITES = {"context": SUITE, "parallel": SUITE_PARALLEL}
+ACCESS_KEY = (os.environ.get("BENCH_ACCESS_KEY") or "").strip()
+# paths that never require the key (docs + the GUI's key probe)
+OPEN_PATHS = ("/docs", "/openapi.json", "/config")
 RESULTS_DIR = REPO_ROOT / "benchmarks" / "results"
 LATEST = RESULTS_DIR / "latest.json"
 RUNS_INDEX = RESULTS_DIR / "runs.jsonl"
@@ -62,14 +76,17 @@ def _env(key: str, default: str = "") -> str:
 def effective_config() -> dict[str, Any]:
     """What a run will actually use (process env, same precedence as the suite)."""
     return {
-        "suite": str(SUITE),
-        "suite_present": SUITE.exists(),
+        "suites": {name: {"script": str(p), "present": p.exists()} for name, p in SUITES.items()},
+        "keyed": bool(ACCESS_KEY),
         "base_url": _env("BENCH_BASE_URL", "http://localhost:8020"),
         "model": _env("BENCH_MODEL", "auto-detect (GET /v1/models, all models online)"),
         "auth": ("basic" if _env("BENCH_BASIC_AUTH")
                  else "bearer" if _env("BENCH_API_KEY")
                  else "none"),
         "default_sizes": _env("BENCH_SIZES", "1024,8192,32768,65536,131072,256000"),
+        "default_levels": _env("BENCH_LEVELS", "1,2,4,8,16"),
+        "default_contexts": _env("BENCH_CONTEXTS", "8192,32768,65536,131072"),
+        "default_warmup": _env("BENCH_WARMUP", "1"),
         "default_runs": _env("BENCH_RUNS", "3"),
         "default_max_tokens": _env("BENCH_MAX_TOKENS", "256"),
         "timeout_s": _env("BENCH_TIMEOUT_S", "600"),
@@ -84,9 +101,16 @@ def sanitize_tag(tag: str) -> str:
 
 
 class BenchRequest(BaseModel):
+    suite: Literal["context", "parallel"] = "context"
     quick: bool = False
     cached: bool = False
+    # context-suite args
     sizes: list[int] | None = None
+    # parallel-suite args
+    levels: list[int] | None = None
+    contexts: list[int] | None = None
+    warmup: int | None = Field(default=None, ge=0)
+    # shared
     runs: int | None = Field(default=None, ge=1)
     max_tokens: int | None = Field(default=None, ge=1)
     tag: str = ""
@@ -193,8 +217,8 @@ class BenchService:
                 continue
             if not isinstance(report, dict):
                 continue
-            # parallel-bench reports don't have a "runs" key, but they should
-            # be included in the index (median values will be empty for those)
+            # parallel-bench reports have no "runs" key; they still belong
+            # in the index (medians come out empty for them)
             if "runs" not in report and "models_detail" not in report:
                 continue
             entry = seen.get(f.stem, {"id": f.stem, "state": "done (stored)"})
@@ -214,8 +238,8 @@ class BenchService:
         self.selected_run = selected if selected in self.index else None
 
     def _record_run(self, run: Run, report: dict | None) -> None:
-        # By keying index entries on the report file's stem, re-scanning
-        # results/ will merge with existing entries instead of duplicating runs
+        # key the index entry by the report file's stem so a re-scan of
+        # results/ merges with it instead of duplicating the run
         entry_id = Path(run.report_file).stem if run.report_file else run.id
         entry = {
             "id": entry_id,
@@ -243,19 +267,28 @@ class BenchService:
     def start(self, req: BenchRequest) -> Run:
         if self.active() is not None:
             raise HTTPException(status_code=409, detail="a benchmark run is already in flight")
-        if not effective_config()["suite_present"]:
-            raise HTTPException(status_code=500, detail=f"suite missing: {SUITE}")
+        suite_path = SUITES[req.suite]
+        if not suite_path.exists():
+            raise HTTPException(status_code=500, detail=f"suite missing: {suite_path}")
         run = Run(time.strftime("%Y%m%d-%H%M%S"), req)
         self.runs[run.id] = run
         env = dict(os.environ)
-        if req.sizes:
-            env["BENCH_SIZES"] = ",".join(str(s) for s in req.sizes)
+        if req.suite == "context":
+            if req.sizes:
+                env["BENCH_SIZES"] = ",".join(str(s) for s in req.sizes)
+        else:
+            if req.levels:
+                env["BENCH_LEVELS"] = ",".join(str(v) for v in req.levels)
+            if req.contexts:
+                env["BENCH_CONTEXTS"] = ",".join(str(v) for v in req.contexts)
+            if req.warmup is not None:
+                env["BENCH_WARMUP"] = str(req.warmup)
         if req.runs is not None:
             env["BENCH_RUNS"] = str(req.runs)
         if req.max_tokens is not None:
             env["BENCH_MAX_TOKENS"] = str(req.max_tokens)
-        cmd = [sys.executable, str(SUITE)]
-        if req.cached:
+        cmd = [sys.executable, str(suite_path)]
+        if req.cached and req.suite == "context":
             cmd.append("--cached")
         if req.quick:
             cmd.append("--quick")
@@ -321,6 +354,19 @@ svc = BenchService()
 app = FastAPI(title="qwen3.8-27b benchmark control", docs_url="/docs")
 
 
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    """Same rule as the basalt endpoint: keyed when BENCH_ACCESS_KEY is set,
+    open when it is not. Constant-time compare on the key."""
+    if not ACCESS_KEY or request.url.path in OPEN_PATHS:
+        return await call_next(request)
+    auth = request.headers.get("authorization", "")
+    given = auth[7:].strip() if auth[:7].lower() == "bearer " else request.headers.get("x-api-key", "")
+    if not given or not secrets.compare_digest(given, ACCESS_KEY):
+        return JSONResponse({"detail": "unauthorized: missing or wrong API key"}, status_code=401)
+    return await call_next(request)
+
+
 @app.get("/config")
 async def config() -> dict:
     return effective_config()
@@ -328,7 +374,7 @@ async def config() -> dict:
 
 @app.get("/status")
 async def status() -> dict:
-    svc._load_index()  # Re-scan results/ so that runs started after boot are reflected
+    svc._load_index()  # re-scan results/ so post-startup runs show up
     active = svc.active()
     entry = svc.selected_entry()
     return {
@@ -354,9 +400,29 @@ async def bench_start(req: BenchRequest) -> dict:
 
 @app.get("/runs")
 async def runs_list() -> list[dict]:
-    svc._load_index()  # Re-scan results/ on every request: both local runs
-    # on the host side and runs via the API are placed here, so the index must not go stale
+    svc._load_index()  # re-scan results/ on every request: host-side local
+    # runs and API runs both land there, and the index must not go stale
     return list(svc.index.values())
+
+
+@app.get("/runs/{run_id}")
+async def runs_get(run_id: str) -> dict:
+    """Full detail of one stored run: index entry + the report JSON itself
+    (the GUI renders context and parallel reports from this)."""
+    svc._load_index()
+    entry = svc.index.get(run_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail=f"unknown run {run_id}")
+    report = None
+    rf = entry.get("report_file")
+    if rf:
+        p = RESULTS_DIR / rf
+        if p.exists():
+            try:
+                report = json.loads(p.read_text())
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"unreadable report {rf}: {exc}")
+    return {"entry": entry, "report": report}
 
 
 @app.post("/runs/select")
