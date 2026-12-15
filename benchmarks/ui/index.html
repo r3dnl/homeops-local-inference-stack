@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bench</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><span class="wordmark">Bench</span></div>
+  <div class="crumb">
+    <span class="crumb-sep" aria-hidden="true">/</span>
+    <span class="model" id="model">benchmark control</span>
+  </div>
+  <span class="grow"></span>
+  <span class="sp">
+    <span class="state" id="state" data-s="offline">Connecting</span>
+  </span>
+  <span class="where" id="host"></span>
+  <span class="where" id="keyed" hidden>API key</span>
+</header>
+
+<form class="auth" id="auth" hidden>
+  <label for="key">API key</label>
+  <input id="key" type="password" autocomplete="off" placeholder="Required by this server">
+  <button type="submit">Connect</button>
+</form>
+
+<main>
+  <section class="panel" aria-label="Bench control">
+    <nav class="tabs" aria-label="Bench control">
+      <div id="tabs" role="tablist">
+        <button type="button" role="tab" data-t="run" aria-selected="true">Run</button>
+        <button type="button" role="tab" data-t="runs" aria-selected="false">Runs</button>
+      </div>
+      <span class="grow"></span>
+    </nav>
+    <div class="body">
+      <!-- start a benchmark -->
+      <section class="pane" id="p-run" role="tabpanel">
+        <div class="suite" role="group" aria-label="Suite">
+          <button type="button" data-suite="context" aria-pressed="true">Context</button>
+          <button type="button" data-suite="parallel" aria-pressed="false">Parallel</button>
+        </div>
+        <form id="start" class="form" autocomplete="off">
+          <div class="fields" id="f-context">
+            <label>Sizes <span class="u">(tokens, comma list)</span>
+              <input name="sizes" placeholder="1024,8192,32768,65536,131072,256000"></label>
+            <label>Runs <span class="u">(timed, per size)</span>
+              <input name="runs" type="number" min="1" placeholder="3"></label>
+            <label class="check"><input name="cached" type="checkbox"> cached seed</label>
+          </div>
+          <div class="fields" id="f-parallel" hidden>
+            <label>Levels <span class="u">(concurrency, comma list)</span>
+              <input name="levels" placeholder="1,2,4,8,16"></label>
+            <label>Contexts <span class="u">(tokens, comma list)</span>
+              <input name="contexts" placeholder="8192,32768,65536,131072"></label>
+            <label>Warm-up <span class="u">(batches per combo)</span>
+              <input name="warmup" type="number" min="0" placeholder="1"></label>
+            <label>Runs <span class="u">(timed batches per combo)</span>
+              <input name="runs" type="number" min="1" placeholder="3"></label>
+          </div>
+          <div class="fields">
+            <label>Max tokens <span class="u">(per request)</span>
+              <input name="max_tokens" type="number" min="1" placeholder="256"></label>
+            <label>Tag <span class="u">(optional)</span>
+              <input name="tag" placeholder="e.g. post-tune"></label>
+            <label class="check"><input name="quick" type="checkbox"> quick</label>
+          </div>
+          <div class="row">
+            <button type="submit" class="btn" id="go">Start</button>
+            <span class="msg" id="msg" aria-live="polite"></span>
+          </div>
+        </form>
+      </section>
+
+      <!-- stored runs + detail -->
+      <section class="pane" id="p-runs" role="tabpanel" hidden>
+        <div class="row">
+          <button type="button" class="btn ghost" id="refresh">Refresh</button>
+          <span class="msg" id="runs-msg" aria-live="polite"></span>
+        </div>
+        <div class="tablewrap"><table id="runs-table">
+          <thead><tr><th>Run</th><th>Tag</th><th>State</th><th>Finished</th><th>Summary</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div id="detail" class="detail" hidden></div>
+      </section>
+    </div>
+  </section>
+</main>
+
+<script src="app.js"></script>
+</body>
+</html>

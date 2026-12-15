@@ -1,21 +1,21 @@
 # docker-compose.yml
 #
 # Stripped-down local inference stack (from ~/repos/qwen3.8-27b-rtx5090):
-# three switchable engine services + their terminal-only benchmark
-# services. Only one engine runs at a time (one GPU). All publish the
-# same host port (8020) with an OpenAI-compatible API, so clients don't
-# notice a switch.
+# three switchable engine services + their benchmark services (a headless
+# REST API plus a small static GUI frontend). Only one engine runs at a
+# time (one GPU). All publish the same host port (8020) with an
+# OpenAI-compatible API, so clients don't notice a switch.
 #
 # Engine selection is a compose profile in .env (single source of truth):
 #
 #   COMPOSE_PROFILES=ninfer    # the ninfer service (Qwen3.8-27B NVFP4)
-#                              # + the bench service
+#                              # + the bench and bench-ui services
 #   COMPOSE_PROFILES=infernix  # the infernix service (Qwen3.8-Flash-Next,
 #                              # a 125B MoE; no bench variant)
 #   COMPOSE_PROFILES=basalt    # the basalt router service (multi-model:
 #                              # Qwen3.8-27B / Qwen4-35B-A3B / Inkling-2
 #                              # ... one model in VRAM at a time) + the
-#                              # bench-basalt service
+#                              # bench-basalt and bench-ui-basalt services
 #
 # `./switch.sh <engine>` flips the line and does down + leftover cleanup +
 # up + smoke test for you. Only one engine runs at a time (one GPU).
@@ -42,14 +42,17 @@
 # (${NINFER_BUILD_DIR:-../ninfer}); the first `up --build` compiles the
 # C++/CUDA engine, which is a slow one-time step.
 #
-# Fixed container names (ninfer, infernix, basalt, bench, bench-basalt) so
+# Fixed container names (ninfer, infernix, basalt, bench, bench-basalt,
+# bench-ui, bench-ui-basalt) so
 # `docker logs <name>`
 # / `docker restart <name>` work either way. All services use
 # restart: "unless-stopped" (crash-restart, manual stop stays stopped).
 #
 # Dropped vs the source repo on purpose: the ninfer-custom fork,
 # the caddy gateway, dcgm-exporter,
-# the Prometheus/Grafana wiring and the Streamlit bench UI. See README.md.
+# the Prometheus/Grafana wiring and the Streamlit bench UI (replaced by a
+# small static GUI in benchmarks/ui/, served by nginx on the bench host
+# port, proxying the headless API). See README.md.
 
 services:
   ninfer:
@@ -273,14 +276,16 @@ services:
           exec basalt serve --config /data/basalt_config.json --host 0.0.0.0 --allowed-host basalt
         fi
 
-  # On-demand benchmark control service (benchmarks/) — terminal-only:
-  # a headless REST API on loopback, no web UI (the source repo's Streamlit
-  # service was dropped). Idle-safe: autostarts with the stack but touches
-  # the GPU only while a run is in flight — it just issues OpenAI-API
-  # requests to the engine over the docker network. Runs
-  # benchmarks/context_bench.py as a subprocess (single-flight). API:
-  # GET /status, POST /bench, GET /runs, GET /metrics (see
-  # benchmarks/server.py docstring; OpenAPI docs at /docs).
+  # On-demand benchmark control service (benchmarks/) — headless REST API,
+  # internal-only on the docker network; the bench-ui service next to it is
+  # what publishes the host port (8040) and serves the static GUI. Idle-safe:
+  # autostarts with the stack but touches the GPU only while a run is in
+  # flight — it just issues OpenAI-API requests to the engine over the docker
+  # network. Runs benchmarks/context_bench.py or parallel_bench.py as a
+  # subprocess (single-flight). API: GET /status, POST /bench, GET /runs,
+  # GET /metrics (see benchmarks/server.py docstring; OpenAPI docs at /docs).
+  # When NINFER_API_KEY is set, BENCH_ACCESS_KEY makes the API require the
+  # same bearer / x-api-key as the engine endpoint on 8020.
   bench:
     profiles: ["ninfer"]
     build:
@@ -294,6 +299,8 @@ services:
       # The suite needs some credential; with NINFER_API_KEY unset the
       # keyless endpoint accepts any non-empty bearer placeholder
       - BENCH_API_KEY=${NINFER_API_KEY:-no-key}
+      # Guards the bench API itself (empty = open, same rule as 8020)
+      - BENCH_ACCESS_KEY=${NINFER_API_KEY:-}
       - BENCH_MODEL=${SERVED_MODEL_NAME:-qwen3.8-27b}
       - BENCH_TIMEOUT_S=${BENCH_TIMEOUT_S:-600}
     volumes:
@@ -303,17 +310,35 @@ services:
       # Benchmark results: run reports + run index, shared with local runs
       # (host-side files under benchmarks/results/, gitignored)
       - ./benchmarks/results:/app/benchmarks/results
-    ports:
-      # Loopback-only
-      - "127.0.0.1:${BENCH_HOST_PORT:-8040}:8040"
     depends_on:
       - ninfer
 
+  # Static GUI frontend for the bench API (decoupled: nginx serves
+  # benchmarks/ui/ and proxies the API paths to the bench backend, so the
+  # browser talks to a single origin — no CORS, no key handling in the GUI
+  # beyond typing it into the same auth form basalt's web UI uses).
+  # Publishes the bench host port on all interfaces, same listen rule as
+  # the engine on 8020.
+  bench-ui:
+    profiles: ["ninfer"]
+    image: nginx:alpine
+    container_name: bench-ui
+    restart: "unless-stopped"
+    environment:
+      - BENCH_UPSTREAM=bench
+    volumes:
+      - ./benchmarks/ui:/usr/share/nginx/html:ro
+      - ./benchmarks/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${BENCH_HOST_PORT:-8040}:80"
+    depends_on:
+      - bench
+
   # The same headless bench service on the basalt profile (the `bench`
-  # service above is ninfer-profile and inactive here; same host port, no
-  # clash). Discovers models via /v1/models and sweeps the loaded ones;
-  # token-accurate padding only applies through the mounted 27B tokenizer
-  # dir — other models fall back to the char heuristic.
+  # service above is ninfer-profile and inactive here; same host port via
+  # bench-ui-basalt, no clash). Discovers models via /v1/models and sweeps
+  # the loaded ones; token-accurate padding only applies through the
+  # mounted 27B tokenizer dir — other models fall back to the char heuristic.
   bench-basalt:
     profiles: ["basalt"]
     build:
@@ -324,16 +349,32 @@ services:
     environment:
       - BENCH_BASE_URL=http://basalt:8080
       - BENCH_API_KEY=${NINFER_API_KEY:-no-key}
+      # Guards the bench API itself (empty = open, same rule as 8020)
+      - BENCH_ACCESS_KEY=${NINFER_API_KEY:-}
       - BENCH_MODEL=${SERVED_MODEL_NAME:-qwen3.8-27b}
       - BENCH_TIMEOUT_S=${BENCH_TIMEOUT_S:-600}
     volumes:
       - ${MODEL_DIR:-./models}/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:/app/models/${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}:ro
       - ./benchmarks/results:/app/benchmarks/results
-    ports:
-      # Loopback-only
-      - "127.0.0.1:${BENCH_HOST_PORT:-8040}:8040"
     depends_on:
       - basalt
+
+  # Static GUI frontend for bench-basalt (see bench-ui above; same files,
+  # different upstream).
+  bench-ui-basalt:
+    profiles: ["basalt"]
+    image: nginx:alpine
+    container_name: bench-ui-basalt
+    restart: "unless-stopped"
+    environment:
+      - BENCH_UPSTREAM=bench-basalt
+    volumes:
+      - ./benchmarks/ui:/usr/share/nginx/html:ro
+      - ./benchmarks/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${BENCH_HOST_PORT:-8040}:80"
+    depends_on:
+      - bench-basalt
 
 volumes:
   # Infernix: file tier of the hybrid prefix cache (survives container recreation)

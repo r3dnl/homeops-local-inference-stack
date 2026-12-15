@@ -1,0 +1,25 @@
+# bench-ui: static GUI frontend + same-origin proxy to the headless bench
+# API. The nginx:alpine image envsubst-renders this template at container
+# start (${BENCH_UPSTREAM} comes from compose; $host/$uri/$remote_addr are
+# not env vars and pass through untouched).
+
+server {
+    listen 80;
+    server_name _;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # Control-plane paths go to the bench backend (benchmarks/server.py).
+    location ~ ^/(bench|runs|status|config|metrics|docs|openapi\.json)(/|$) {
+        proxy_pass http://${BENCH_UPSTREAM}:8040;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 60s;
+    }
+
+    # Everything else is the GUI itself.
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+}
