@@ -131,6 +131,7 @@ class Run:
         self.exit_code: int | None = None
         self.error: str | None = None
         self.report: dict | None = None
+        self.report_file: str | None = None
         self._proc: subprocess.Popen | None = None
 
     def to_dict(self, include_report: bool = False) -> dict[str, Any]:
@@ -190,7 +191,11 @@ class BenchService:
                 report = json.loads(f.read_text())
             except Exception:
                 continue
-            if "runs" not in report:
+            if not isinstance(report, dict):
+                continue
+            # parallel-bench reports don't have a "runs" key, but they should
+            # be included in the index (median values will be empty for those)
+            if "runs" not in report and "models_detail" not in report:
                 continue
             entry = seen.get(f.stem, {"id": f.stem, "state": "done (stored)"})
             entry.setdefault("report_file", f.name)
@@ -209,14 +214,17 @@ class BenchService:
         self.selected_run = selected if selected in self.index else None
 
     def _record_run(self, run: Run, report: dict | None) -> None:
+        # By keying index entries on the report file's stem, re-scanning
+        # results/ will merge with existing entries instead of duplicating runs
+        entry_id = Path(run.report_file).stem if run.report_file else run.id
         entry = {
-            "id": run.id,
+            "id": entry_id,
             "tag": run.tag,
             "state": run.state,
             "started_at": run.started_at,
             "finished_at": run.finished_at,
             "exit_code": run.exit_code,
-            "report_file": LATEST.name if report else None,
+            "report_file": run.report_file,
             "finished_ts": time.time(),
             "medians": context_medians(report) if report else {},
         }
@@ -283,6 +291,7 @@ class BenchService:
             if m:
                 break
         if m:
+            run.report_file = Path(m.group(1)).name
             try:
                 run.report = json.loads(Path(m.group(1)).read_text())
             except Exception as exc:
@@ -319,6 +328,7 @@ async def config() -> dict:
 
 @app.get("/status")
 async def status() -> dict:
+    svc._load_index()  # Re-scan results/ so that runs started after boot are reflected
     active = svc.active()
     entry = svc.selected_entry()
     return {
@@ -344,6 +354,8 @@ async def bench_start(req: BenchRequest) -> dict:
 
 @app.get("/runs")
 async def runs_list() -> list[dict]:
+    svc._load_index()  # Re-scan results/ on every request: both local runs
+    # on the host side and runs via the API are placed here, so the index must not go stale
     return list(svc.index.values())
 
 
@@ -357,7 +369,7 @@ async def runs_select(payload: dict) -> dict:
 
 @app.get("/bench")
 async def bench_list() -> list[dict]:
-    return [r.to_dict() for r in reversed(list(svc.runs.values()))[:20]]
+    return [r.to_dict() for r in list(reversed(list(svc.runs.values())))[:20]]
 
 
 @app.get("/bench/{run_id}")
@@ -370,6 +382,7 @@ async def bench_get(run_id: str) -> dict:
 
 @app.get("/metrics", response_class=PlainTextResponse)
 async def metrics() -> str:
+    svc._load_index()
     active = svc.active()
     lines = [
         "# HELP bench_status 0=idle, 1=a benchmark run is in flight",
