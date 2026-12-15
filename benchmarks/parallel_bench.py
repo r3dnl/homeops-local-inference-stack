@@ -43,6 +43,12 @@ then from benchmarks/.env — process env wins; see benchmarks/.env.example):
   BENCH_MAX_TOKENS  completion budget per request (default 256)
   BENCH_RUNS        timed batches per context x level combo (default 3)
   BENCH_WARMUP      warm-up batches per context x level combo (default 1)
+  BENCH_CACHE_PROBE 1 = after each model x context's batches, send one cold
+                    (fresh seed) + one hot (same seed) request alone at
+                    concurrency 1; the report records the prefix-cache TTFT
+                    gain per context (default 0)
+  BENCH_TAGS        comma list of freeform run tags, recorded verbatim in the
+                    report's "tags" field (default: none)
   BENCH_TOKENIZER   model tokenizer.json (default: auto-detected under ./models/)
   BENCH_TIMEOUT_S   per-request timeout (default 600)
 
@@ -291,10 +297,11 @@ def summarize(results: list, wall: float) -> dict:
 def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
                 levels: list, default_contexts: list, max_tokens: int,
                 warmup: int, runs: int, timeout_s: float, seed_base: int,
-                safety: int) -> tuple:
+                safety: int, cache_probe: bool = False) -> tuple:
     """Run the whole context x level sweep against one model.
 
-    Returns (per-context plan+combos, raw request records, thinking-flag).
+    Returns (per-context plan+combos, raw request records, thinking-flag,
+    cache-probe records).
     Contexts are clamped to this model's own max_model_len (from
     /v1/models when discovered, else the MAX_MODEL_LEN constant) and the
     padder is re-detected per model, like context_bench.sweep_model.
@@ -335,6 +342,7 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
         ctx: {lvl: [] for lvl in plan[ctx]} for ctx in contexts
     }
     all_requests = []
+    probes: list = []
     stop_all = False
     try:
         for ci, ctx in enumerate(contexts):
@@ -383,11 +391,37 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
                     elif n_fail:
                         print(f"{tag} warm-up: {n_fail}/{len(results)} request(s) "
                               f"failed (continuing)", flush=True)
+                if cache_probe and not stop_all:
+                    # prefix-cache probe: one cold request (fresh seed) then
+                    # the same prompt again (hot), alone at concurrency 1 —
+                    # the TTFT ratio is what --enable-prefix-caching buys at
+                    # this context size. The 5M seed offset stays clear of
+                    # the batch seeds (ci*10M + li*100K + b*1000).
+                    probe_seed = seed_base + ci * 10_000_000 + 5_000_000
+                    try:
+                        cold = time_one(base_url, headers, model, padder, ctx,
+                                        max_tokens, probe_seed, timeout_s,
+                                        thinking_off)
+                        hit = time_one(base_url, headers, model, padder, ctx,
+                                       max_tokens, probe_seed, timeout_s,
+                                       thinking_off)
+                        speedup = (round(cold["ttft_s"] / hit["ttft_s"], 2)
+                                   if hit["ttft_s"] > 1e-6 else None)
+                        probes.append({"context": ctx,
+                                       "cold_ttft_s": round(cold["ttft_s"], 3),
+                                       "hit_ttft_s": round(hit["ttft_s"], 3),
+                                       "speedup": speedup})
+                        print(f"[{fmt_ctx(ctx)} probe] cold TTFT={cold['ttft_s']:.2f}s "
+                              f"hit TTFT={hit['ttft_s']:.2f}s "
+                              f"speedup={speedup}", flush=True)
+                    except Exception as exc:  # noqa: BLE001 - a failed probe never sinks a run
+                        probes.append({"context": ctx, "error": str(exc)})
+                        print(f"[{fmt_ctx(ctx)} probe] failed: {exc}", flush=True)
                 if stop_all:
                     break
     except KeyboardInterrupt:
         print("\ninterrupted — writing partial results", flush=True)
-    return plan, contexts, combos, all_requests, thinking_off
+    return plan, contexts, combos, all_requests, thinking_off, probes
 
 
 def main():
@@ -418,6 +452,8 @@ def main():
                  f"integers): {exc}")
     runs = int(cfg("BENCH_RUNS", "3"))
     warmup = int(cfg("BENCH_WARMUP", "1"))
+    cache_probe = (cfg("BENCH_CACHE_PROBE") or "").strip().lower() in ("1", "true", "yes")
+    tags = [t.strip() for t in (cfg("BENCH_TAGS") or "").split(",") if t.strip()]
     max_tokens = int(cfg("BENCH_MAX_TOKENS", str(DEFAULT_MAX_TOKENS)))
     levels_raw = cfg("BENCH_LEVELS", ",".join(str(l) for l in DEFAULT_LEVELS))
     levels = sorted({int(x) for x in levels_raw.split(",") if x.strip()})
@@ -465,7 +501,9 @@ def main():
     for m in models:
         print(f"model    : {m['id']} ({model_note})")
     print(f"max_tokens={max_tokens}, {warmup} warm-up + {runs} timed batch(es) "
-          f"per context x level combo")
+          f"per context x level combo" + ("; cache probe on" if cache_probe else ""))
+    if tags:
+        print(f"tags     : {', '.join(tags)}")
 
     gpu_before = gpu_snapshot()
     if gpu_before:
@@ -479,12 +517,14 @@ def main():
     any_plan = False
     try:
         for mi, model_rec in enumerate(models):
-            plan, ctxs, combos, requests, _thinking = sweep_model(
+            plan, ctxs, combos, requests, _thinking, probes = sweep_model(
                 model_rec, base_url, headers, cfg, levels, contexts, max_tokens,
-                warmup, runs, timeout_s, seed_base + mi * 1_000_000, safety)
+                warmup, runs, timeout_s, seed_base + mi * 1_000_000, safety,
+                cache_probe)
             any_plan = any_plan or any(plan.values())
             per_model.append({"model": model_rec["id"], "plan": plan,
-                              "contexts": ctxs, "combos": combos})
+                              "contexts": ctxs, "combos": combos,
+                              "cache_probe": probes})
             all_requests.extend(requests)
     except KeyboardInterrupt:
         print("\ninterrupted — writing partial results", flush=True)
@@ -509,6 +549,7 @@ def main():
         "model": ",".join(m["id"] for m in models),
         "models": [m["id"] for m in models],
         "model_source": model_note,
+        "tags": tags,
         "transport": transport,
         "concurrency_levels": levels,
         "context_targets": contexts,
@@ -533,6 +574,7 @@ def main():
                     }
                     for ctx in pm["contexts"] if pm["plan"][ctx]
                 ],
+                "cache_probe": pm.get("cache_probe", []),
             }
             for pm in per_model
         ],

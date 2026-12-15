@@ -1,16 +1,18 @@
 """On-demand benchmark control service for the Qwen3.8-27B inference stack.
 
-Runs benchmarks/context_bench.py or benchmarks/parallel_bench.py as a
-subprocess, then exposes:
+Runs benchmarks/parallel_bench.py (the unified concurrency-grid runner;
+context_bench.py stays for terminal one-off sweeps) as a subprocess, then
+exposes:
 
   GET  /docs              OpenAPI docs (headless REST API; the GUI is a
                           separate decoupled frontend hitting this API)
-  GET  /config            effective benchmark options (+ "keyed": whether
-                          an API key is required on this service)
+  GET  /config            GUI boot payload: defaults, slider cap + workload
+                          watermark, host topology, live model list
+                          (+ "keyed": whether an API key is required here)
   GET  /status            active-run state + last result summary
-  POST /bench             start a run  body: {suite?: "context"|"parallel",
-                          quick?, cached?, sizes?, levels?, contexts?,
-                          warmup?, runs?, max_tokens?, tag?}
+  POST /bench             start a run  body: {levels?, contexts?, runs?,
+                          warmup?, cache_probe?, models?, tags?} — unset
+                          fields fall back to the BENCH_* defaults
   GET  /runs              run index (all stored runs, incl. local ones,
                           newest first)
   GET  /runs/{run_id}     stored run: index entry + full report JSON
@@ -24,38 +26,43 @@ Auth: when BENCH_ACCESS_KEY is non-empty every endpoint except /docs and
 /openapi.json requires "Authorization: Bearer <key>" or "x-api-key: <key>"
 (same rule as the basalt inference endpoint on 8020). Empty = open.
 
-Idle-safe: the container autostarts with the stack but touches the GPU
-only while a run is in flight. Single-flight: one run at a time.
+Idle-safe: the container autostarts with the stack and holds an idle GPU
+device reservation only so nvidia-smi can report the GPU in the run
+topology — it never runs GPU compute. Single-flight: one run at a time.
 
 Runs index: benchmarks/results/runs.jsonl (one line per completed run:
-id, tag, times, exit code, medians) plus the suite's own report JSONs,
-so local (host-side) runs show up in the index too.
+id, tags, times, exit code, medians, models/contexts/levels/warmup) plus
+the suite's own report JSONs, so local (host-side) runs show up in the
+index too.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import platform
 import re
 import secrets
+import socket
 import statistics
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 APP_ROOT = Path(__file__).resolve().parent          # <repo>/benchmarks (or /app/benchmarks)
 REPO_ROOT = APP_ROOT.parent
-SUITE = REPO_ROOT / "benchmarks" / "context_bench.py"
-SUITE_PARALLEL = REPO_ROOT / "benchmarks" / "parallel_bench.py"
-SUITES = {"context": SUITE, "parallel": SUITE_PARALLEL}
+SUITE = REPO_ROOT / "benchmarks" / "parallel_bench.py"   # the unified runner
 ACCESS_KEY = (os.environ.get("BENCH_ACCESS_KEY") or "").strip()
 # paths that never require the key (docs + the GUI's key probe)
 OPEN_PATHS = ("/docs", "/openapi.json", "/config")
@@ -73,24 +80,104 @@ def _env(key: str, default: str = "") -> str:
     return os.environ.get(key) or default
 
 
+def _int(key: str, default: int) -> int:
+    try:
+        return int(_env(key, str(default)))
+    except ValueError:
+        return default
+
+
+def _int_list(key: str, default: str) -> list[int]:
+    """Comma-separated int knob -> list (a bad value falls back to the default)."""
+    try:
+        return [int(x) for x in _env(key, default).split(",") if x.strip()]
+    except ValueError:
+        return [int(x) for x in default.split(",")]
+
+
+BASE_URL = _env("BENCH_BASE_URL", "http://localhost:8020")
+# run-shaping defaults (the GUI pre-selects from these; BENCH_* env or
+# benchmarks/.env in the container overrides them)
+MAX_LEVELS = max(1, _int("BENCH_MAX_LEVELS", 16))
+DEFAULT_LEVELS = _int_list("BENCH_LEVELS", "1,2,4,8,16")
+DEFAULT_CONTEXTS = _int_list("BENCH_CONTEXTS", "8192,32768,65536,131072")
+DEFAULT_RUNS = max(1, _int("BENCH_RUNS", 3))
+DEFAULT_WARMUP = _env("BENCH_WARMUP", "1").strip() not in ("", "0")
+DEFAULT_CACHE_PROBE = _env("BENCH_CACHE_PROBE", "0").strip().lower() in ("1", "true", "yes")
+# projected-workload warning threshold (models x contexts x sum over levels
+# of level x (runs + warmup)); 0 disables it
+_wm = _int("BENCH_WORKLOAD_WATERMARK", 1000)
+WATERMARK: int | None = _wm if _wm > 0 else None
+
+
+def _gpu_name() -> str | None:
+    """GPU name for the topology tag; None when nvidia-smi is unavailable."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=5)
+        return out.stdout.strip().splitlines()[0].strip() or None
+    except Exception:
+        return None
+
+
+def _hostname() -> str:
+    # /etc/hostname is bind-mounted from the host by compose; in a container
+    # without the mount it (like gethostname()) is just the container id
+    try:
+        return Path("/etc/hostname").read_text().strip() or socket.gethostname()
+    except OSError:
+        return socket.gethostname()
+
+
+TOPOLOGY = {
+    "hostname": _hostname(),
+    "os": platform.release(),
+    "gpu": _gpu_name(),
+    "engine": urllib.parse.urlparse(BASE_URL).hostname or BASE_URL,
+}
+
+
+def _engine_headers() -> dict:
+    """Auth headers for the engine endpoint (same knobs the runner reads)."""
+    basic = _env("BENCH_BASIC_AUTH")
+    if basic:
+        user, _, pw = basic.partition(":")
+        if user and pw:
+            return {"Authorization": "Basic " + base64.b64encode(
+                f"{user}:{pw}".encode()).decode()}
+    key = _env("BENCH_API_KEY")
+    return {"Authorization": f"Bearer {key}"} if key else {}
+
+
+def _fetch_models() -> list[str]:
+    """Live model list for the GUI's selector; [] when the endpoint is down."""
+    req = urllib.request.Request(BASE_URL.rstrip("/") + "/v1/models",
+                                 headers=_engine_headers())
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read())
+        return [m["id"] for m in data.get("data", []) if m.get("id")]
+    except Exception:
+        return []
+
+
 def effective_config() -> dict[str, Any]:
-    """What a run will actually use (process env, same precedence as the suite)."""
+    """GUI boot payload: defaults, caps, topology, live models."""
     return {
-        "suites": {name: {"script": str(p), "present": p.exists()} for name, p in SUITES.items()},
         "keyed": bool(ACCESS_KEY),
-        "base_url": _env("BENCH_BASE_URL", "http://localhost:8020"),
-        "model": _env("BENCH_MODEL", "auto-detect (GET /v1/models, all models online)"),
-        "auth": ("basic" if _env("BENCH_BASIC_AUTH")
-                 else "bearer" if _env("BENCH_API_KEY")
-                 else "none"),
-        "default_sizes": _env("BENCH_SIZES", "1024,8192,32768,65536,131072,256000"),
-        "default_levels": _env("BENCH_LEVELS", "1,2,4,8,16"),
-        "default_contexts": _env("BENCH_CONTEXTS", "8192,32768,65536,131072"),
-        "default_warmup": _env("BENCH_WARMUP", "1"),
-        "default_runs": _env("BENCH_RUNS", "3"),
-        "default_max_tokens": _env("BENCH_MAX_TOKENS", "256"),
+        "base_url": BASE_URL,
+        "max_levels": MAX_LEVELS,
+        "watermark": WATERMARK,
+        "defaults": {
+            "levels": DEFAULT_LEVELS,
+            "contexts": DEFAULT_CONTEXTS,
+            "runs": DEFAULT_RUNS,
+            "warmup": DEFAULT_WARMUP,
+            "cache_probe": DEFAULT_CACHE_PROBE,
+        },
+        "topology": TOPOLOGY,
+        "models": _fetch_models(),
         "timeout_s": _env("BENCH_TIMEOUT_S", "600"),
-        "tokenizer": _env("BENCH_TOKENIZER", "auto-detect (./models/*/tokenizer.json)"),
     }
 
 
@@ -101,19 +188,43 @@ def sanitize_tag(tag: str) -> str:
 
 
 class BenchRequest(BaseModel):
-    suite: Literal["context", "parallel"] = "context"
-    quick: bool = False
-    cached: bool = False
-    # context-suite args
-    sizes: list[int] | None = None
-    # parallel-suite args
-    levels: list[int] | None = None
-    contexts: list[int] | None = None
-    warmup: int | None = Field(default=None, ge=0)
-    # shared
-    runs: int | None = Field(default=None, ge=1)
-    max_tokens: int | None = Field(default=None, ge=1)
-    tag: str = ""
+    """Unset fields fall back to the BENCH_* defaults (parsed at module level)."""
+    levels: list[int] = Field(default_factory=lambda: list(DEFAULT_LEVELS))
+    contexts: list[int] = Field(default_factory=lambda: list(DEFAULT_CONTEXTS))
+    runs: int = Field(default_factory=lambda: DEFAULT_RUNS, ge=1)
+    warmup: bool = DEFAULT_WARMUP
+    cache_probe: bool = DEFAULT_CACHE_PROBE
+    models: list[str] | None = None
+    tags: list[str] = Field(default_factory=list)
+
+    @field_validator("levels")
+    @classmethod
+    def _check_levels(cls, v: list[int]) -> list[int]:
+        if not v:
+            raise ValueError("levels: pick at least one concurrency level")
+        if any(l < 1 or l > MAX_LEVELS for l in v):
+            raise ValueError(f"levels must be integers in 1..{MAX_LEVELS}")
+        return sorted(set(v))
+
+    @field_validator("contexts")
+    @classmethod
+    def _check_contexts(cls, v: list[int]) -> list[int]:
+        if not v:
+            raise ValueError("contexts: pick at least one context size")
+        if any(c < 1 for c in v):
+            raise ValueError("contexts must be positive integers")
+        return sorted(set(v))
+
+    @field_validator("models")
+    @classmethod
+    def _check_models(cls, v: list[str] | None) -> list[str] | None:
+        out = [m.strip() for m in (v or []) if m.strip()]
+        return out or None  # empty selection = auto-detect everything online
+
+    @field_validator("tags")
+    @classmethod
+    def _check_tags(cls, v: list[str]) -> list[str]:
+        return [t.strip()[:120] for t in v if t.strip()]
 
 
 def ctx_label(label: str) -> str:
@@ -147,7 +258,7 @@ class Run:
     def __init__(self, run_id: str, req: BenchRequest):
         self.id = run_id
         self.req = req
-        self.tag = sanitize_tag(req.tag)
+        self.tags = list(req.tags)
         self.state = "starting"                    # starting|running|done|failed
         self.started_at = datetime.now(timezone.utc).isoformat()
         self.started_ts = time.time()
@@ -161,7 +272,7 @@ class Run:
     def to_dict(self, include_report: bool = False) -> dict[str, Any]:
         d: dict[str, Any] = {
             "id": self.id,
-            "tag": self.tag,
+            "tags": self.tags,
             "state": self.state,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -231,7 +342,19 @@ class BenchService:
                 except Exception:
                     entry["finished_ts"] = f.stat().st_mtime
             entry["medians"] = context_medians(report)
+            entry.setdefault("models", report.get("models") or [])
+            entry.setdefault("contexts", report.get("context_targets") or [])
+            entry.setdefault("levels", report.get("concurrency_levels") or [])
+            entry.setdefault("warmup", bool(report.get("warmup_per_combo")))
+            if "tags" not in entry and report.get("tags"):
+                entry["tags"] = list(report["tags"])
             seen[f.stem] = entry
+        for entry in seen.values():
+            # new records carry a tags list; legacy ones a single tag (jsonl
+            # field, or the report-file stem suffix like "_parallel")
+            if "tags" not in entry:
+                legacy = entry.get("tag") or ""
+                entry["tags"] = [legacy] if legacy else []
         # newest first by finished timestamp
         self.index = {k: v for k, v in sorted(
             seen.items(), key=lambda kv: kv[1].get("finished_ts") or 0, reverse=True)}
@@ -243,7 +366,7 @@ class BenchService:
         entry_id = Path(run.report_file).stem if run.report_file else run.id
         entry = {
             "id": entry_id,
-            "tag": run.tag,
+            "tags": run.tags,
             "state": run.state,
             "started_at": run.started_at,
             "finished_at": run.finished_at,
@@ -252,6 +375,18 @@ class BenchService:
             "finished_ts": time.time(),
             "medians": context_medians(report) if report else {},
         }
+        # the Results selector reads these straight off the index entry —
+        # the finished report wins, a failed run falls back to the request
+        if report:
+            entry["models"] = report.get("models") or []
+            entry["contexts"] = report.get("context_targets") or []
+            entry["levels"] = report.get("concurrency_levels") or []
+            entry["warmup"] = bool(report.get("warmup_per_combo"))
+        else:
+            entry["models"] = run.req.models or []
+            entry["contexts"] = run.req.contexts
+            entry["levels"] = run.req.levels
+            entry["warmup"] = bool(run.req.warmup)
         self.index[run.id] = entry
         self.last_run_at = time.time()
         self.last_run_id = run.id
@@ -267,36 +402,26 @@ class BenchService:
     def start(self, req: BenchRequest) -> Run:
         if self.active() is not None:
             raise HTTPException(status_code=409, detail="a benchmark run is already in flight")
-        suite_path = SUITES[req.suite]
-        if not suite_path.exists():
-            raise HTTPException(status_code=500, detail=f"suite missing: {suite_path}")
+        if not SUITE.exists():
+            raise HTTPException(status_code=500, detail=f"suite missing: {SUITE}")
         run = Run(time.strftime("%Y%m%d-%H%M%S"), req)
         self.runs[run.id] = run
         env = dict(os.environ)
-        if req.suite == "context":
-            if req.sizes:
-                env["BENCH_SIZES"] = ",".join(str(s) for s in req.sizes)
-        else:
-            if req.levels:
-                env["BENCH_LEVELS"] = ",".join(str(v) for v in req.levels)
-            if req.contexts:
-                env["BENCH_CONTEXTS"] = ",".join(str(v) for v in req.contexts)
-            if req.warmup is not None:
-                env["BENCH_WARMUP"] = str(req.warmup)
-        if req.runs is not None:
-            env["BENCH_RUNS"] = str(req.runs)
-        if req.max_tokens is not None:
-            env["BENCH_MAX_TOKENS"] = str(req.max_tokens)
-        cmd = [sys.executable, str(suite_path)]
-        if req.cached and req.suite == "context":
-            cmd.append("--cached")
-        if req.quick:
-            cmd.append("--quick")
+        # explicit values always win over the runner's benchmarks/.env defaults
+        env["BENCH_LEVELS"] = ",".join(str(v) for v in req.levels)
+        env["BENCH_CONTEXTS"] = ",".join(str(v) for v in req.contexts)
+        env["BENCH_RUNS"] = str(req.runs)
+        env["BENCH_WARMUP"] = "1" if req.warmup else "0"
+        env["BENCH_CACHE_PROBE"] = "1" if req.cache_probe else "0"
+        if req.tags:
+            env["BENCH_TAGS"] = ",".join(req.tags)
+        if req.models:
+            env["BENCH_MODEL"] = ",".join(req.models)
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         log_path = RESULTS_DIR / f"{run.id}.log"
         log = open(log_path, "w")
         run._proc = subprocess.Popen(
-            cmd, env=env, cwd=str(REPO_ROOT),
+            [sys.executable, str(SUITE)], env=env, cwd=str(REPO_ROOT),
             stdout=log, stderr=subprocess.STDOUT)
         run.state = "running"
         threading.Thread(target=self._reap, args=(run, log), daemon=True).start()
@@ -368,7 +493,9 @@ async def require_api_key(request: Request, call_next):
 
 
 @app.get("/config")
-async def config() -> dict:
+def config() -> dict:
+    """Sync def on purpose: _fetch_models() blocks on urllib for up to 5 s
+    and FastAPI runs sync endpoints in a worker thread."""
     return effective_config()
 
 
@@ -385,7 +512,7 @@ async def status() -> dict:
         "runs_total": svc.runs_total,
         "runs_failed": svc.runs_failed,
         "index": [
-            {k: v[k] for k in ("id", "tag", "state", "finished_at", "medians")
+            {k: v[k] for k in ("id", "tags", "state", "finished_at", "medians")
              if k in v}
             for v in list(svc.index.values())[:20]
         ],
@@ -475,11 +602,13 @@ async def metrics() -> str:
                 lines.append(f'bench_selected_ctx_value{{context="{ctx}",metric="{k}"}} {vals[k]:.3f}')
     recent = [v for v in list(svc.index.values())[:MAX_METRIC_RUNS] if v.get("medians")]
     for entry in recent:
-        run_label = entry.get("tag") or entry["id"]
-        lines.append(f'bench_run_info{{run="{run_label}",id="{entry["id"]}",tag="{entry.get("tag") or ""}"}} 1')
+        # run label stays the stable id; tag = the joined raw tags, sanitized
+        run_label = entry["id"]
+        tag_label = sanitize_tag(",".join(entry.get("tags") or []))
+        lines.append(f'bench_run_info{{run="{run_label}",id="{run_label}",tag="{tag_label}"}} 1')
         for ctx, vals in entry["medians"].items():
             for k in METRIC_KEYS:
                 lines.append(
                     f'bench_ctx_value{{context="{ctx}",metric="{k}",'
-                    f'run="{run_label}",id="{entry["id"]}"}} {vals[k]:.3f}')
+                    f'run="{run_label}",id="{run_label}"}} {vals[k]:.3f}')
     return "\n".join(lines) + "\n"
