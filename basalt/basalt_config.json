@@ -1,0 +1,42 @@
+{
+  "version": 2,
+  "engine": {
+    "max-context": 262144,
+    "max-running": 8,
+    "ram-reserve-mib": 4096,
+    "vision": "dynamic",
+    "conversation-cache-disk-mib": 20480
+  },
+  "server": {
+    "model-cache-mib": 20480
+  },
+  "models": [
+    {
+      "model": "/models/ngram/Qwen4-35B-A3B-NVFP4.basalt",
+      "alias": "qwen4-35b-a3b",
+      "kv": "int8",
+      "max-context": 1048576,
+      "rope-scaling": "yarn",
+      "rope-scale": 4
+    },
+    {
+      "model": "/models/Qwen3.8-27B-QUASAR-NVFP4.basalt",
+      "alias": "qwen3.8-27b",
+      "kv": "int8"
+    },
+    {
+      "model": "/models/Qwen3.8-FN-NVFP4-DQ6_K.basalt",
+      "alias": "qwen3.8-flash-next",
+      "kv": "int8",
+      "stall-seconds": 120,
+      "max-context": 524288,
+      "rope-scaling": "yarn",
+      "rope-scale": 2
+    },
+    {
+      "model": "/models/Inkling-2-Mini-NVFP4-MX8.basalt",
+      "alias": "inkling-2-mini",
+      "kv": "int8"
+    }
+  ]
+}
