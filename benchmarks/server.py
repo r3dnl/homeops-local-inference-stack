@@ -99,9 +99,9 @@ BASE_URL = _env("BENCH_BASE_URL", "http://localhost:8020")
 # run-shaping defaults (the GUI pre-selects from these; BENCH_* env or
 # benchmarks/.env in the container overrides them)
 MAX_LEVELS = max(1, _int("BENCH_MAX_LEVELS", 16))
-DEFAULT_LEVELS = _int_list("BENCH_LEVELS", "1,2,4,8,16")
+DEFAULT_LEVELS = _int_list("BENCH_LEVELS", "1,2,3,4")
 DEFAULT_CONTEXTS = _int_list("BENCH_CONTEXTS", "8192,32768,65536,131072")
-DEFAULT_RUNS = max(1, _int("BENCH_RUNS", 3))
+DEFAULT_RUNS = max(1, _int("BENCH_RUNS", 1))
 DEFAULT_WARMUP = _env("BENCH_WARMUP", "1").strip() not in ("", "0")
 DEFAULT_CACHE_PROBE = _env("BENCH_CACHE_PROBE", "0").strip().lower() in ("1", "true", "yes")
 # projected-workload warning threshold (models x contexts x sum over levels
