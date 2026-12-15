@@ -27,9 +27,9 @@
 # Steps:
 #   1. `docker compose down --remove-orphans` — stop the current stack.
 #   2. Set COMPOSE_PROFILES in .env to the selected engine — compose starts
-#      only the services of that profile (the engine + the bench service on
-#      the ninfer profile). .env is the single source of truth, so plain
-#      `docker compose` commands work from here on.
+#      only the services of that profile (the engine + the bench service and
+#      its GUI frontend on 8040 on the ninfer profile). .env is the single
+#      source of truth, so plain `docker compose` commands work from here on.
 #   3. Remove containers `down` left behind: compose's `down` skips services
 #      whose profile just went inactive, so the previous engine would
 #      survive and keep holding host port 8020 + the GPU. Leftovers are

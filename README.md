@@ -14,7 +14,8 @@ A minimal local inference stack: one GPU, three switchable engines —
 [NInfer](https://github.com/Neroued/ninfer),
 [Infernix](https://github.com/Wallawalla47/Infernix) and the
 [Basalt](https://github.com/jesdga95/basalt) router — one OpenAI-compatible
-endpoint on port **8020**, plus a terminal-only benchmark service.
+endpoint on port **8020**, plus a benchmark service with a small GUI on port
+**8040**.
 Stripped-down, cleaned version of `~/repos/qwen3.8-27b-rtx5090`.
 
 | Engine (compose profile) | Model served | Format |
@@ -161,17 +162,24 @@ VictoriaMetrics and Grafana's **Inference deck** dashboard
 (`dashboards.home/d/deck-inference`, row 7 — plus `DeckBasalt*` alert
 rules in the observer's vmalert config).
 
-## Benchmarks (terminal-only)
+## Benchmarks (GUI + REST API on 8040)
 
 The `bench` service (ninfer profile; `bench-basalt` on the basalt profile)
-autostarts with the stack, touches the
-GPU only while a run is in flight, and speaks a small REST API on loopback
-port 8040 (endpoints documented in `benchmarks/server.py`):
+autostarts with the stack, touches the GPU only while a run is in flight, and
+speaks a small REST API (endpoints documented in `benchmarks/server.py`).
+A separate decoupled frontend — `bench-ui` / `bench-ui-basalt`, a plain
+nginx service serving the static files in `benchmarks/ui/` — publishes host
+port 8040 on all interfaces (same listen rule as the engine on 8020): the
+GUI at the port root starts context/parallel benchmarks and renders the
+result metrics, and proxies the API paths to the backend on the same origin.
+With `NINFER_API_KEY` set, the API requires the same bearer / `x-api-key`
+(enter it in the GUI's API-key form); empty = open.
 
 ```sh
 curl -s 127.0.0.1:8040/status                       # idle/active + last run
-curl -s -X POST 127.0.0.1:8040/bench -d '{"quick": true}' -H 'content-type: application/json'
+curl -s -X POST 127.0.0.1:8040/bench -d '{"suite": "parallel", "quick": true}' -H 'content-type: application/json'
 curl -s 127.0.0.1:8040/runs                         # run index, newest first
+curl -s 127.0.0.1:8040/runs/<id>                    # index entry + full report JSON
 ```
 
 Runs also work without the service, straight from the terminal (deps land in

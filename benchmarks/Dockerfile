@@ -19,7 +19,8 @@ RUN pip install --no-cache-dir \
 
 # The suite (executed via subprocess) and the headless control API.
 # results/ is bind-mounted over by compose (shared with host-side runs);
-# ui/ (Streamlit app, own service) is not part of this image.
+# ui/ (the static GUI, served by the separate bench-ui nginx service) is
+# not part of this image.
 COPY benchmarks/context_bench.py benchmarks/parallel_bench.py benchmarks/server.py /app/benchmarks/
 
 EXPOSE 8040
