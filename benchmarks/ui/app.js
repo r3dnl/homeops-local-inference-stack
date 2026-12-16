@@ -64,8 +64,10 @@ $("#tabs").addEventListener("click", (e) => {
   $("#p-run").hidden = b.dataset.t !== "run";
   $("#p-results").hidden = b.dataset.t !== "results";
   $("#p-compare").hidden = b.dataset.t !== "compare";
+  $("#p-surface").hidden = b.dataset.t !== "surface";
   if (b.dataset.t === "results") loadResults();
-  if (b.dataset.t === "compare") loadCompare(false);
+  if (b.dataset.t === "compare") loadCompare();
+  if (b.dataset.t === "surface") loadSurface();
 });
 
 // ---------- run form ----------
@@ -87,7 +89,42 @@ function projectedWorkload() {
   return nMod * nCtx * sum * (runs + warm);
 }
 
+// tags exactly as the submit handler assembles them (freeform + topology + model=)
+function runTags(models) {
+  const tags = ($('[name="tags"]').value || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const t = cfg?.topology || {};
+  if (t.engine) tags.push("engine=" + t.engine);
+  if (t.hostname) tags.push("hostname=" + t.hostname);
+  if (t.os) tags.push("os=" + t.os);
+  if (t.gpu) tags.push("gpu=" + t.gpu);
+  for (const m of models) tags.push("model=" + m);
+  return tags;
+}
+
+// mirrors BenchService.start() in server.py: env-prefixed suite invocation
+function refreshCmdPreview() {
+  const el = $("#cmd-preview");
+  if (!el || !concSlider || !runsSlider) return;
+  const [lo, hi] = concSlider.get().map(Number);
+  const levels = [];
+  for (let l = lo; l <= hi; l++) levels.push(l);
+  const contexts = [...document.querySelectorAll("#ctx-checks input:checked")].map((i) => +i.value);
+  const models = selectedModels();
+  const parts = [
+    "BENCH_LEVELS=" + levels.join(","),
+    "BENCH_CONTEXTS=" + contexts.join(","),
+    "BENCH_RUNS=" + Number(runsSlider.get()),
+    "BENCH_WARMUP=" + ($('[name="warmup"]').checked ? 1 : 0),
+    "BENCH_CACHE_PROBE=" + ($('[name="cache_probe"]').checked ? 1 : 0),
+  ];
+  if (models.length) parts.push("BENCH_MODEL=" + models.join(","));
+  const tags = runTags(models);
+  if (tags.length) parts.push("BENCH_TAGS=" + tags.join(","));
+  el.textContent = parts.join(" \\\n") + " \\\n" + "python benchmarks/parallel_bench.py";
+}
+
 function refreshProjection() {
+  refreshCmdPreview();
   const n = projectedWorkload();
   $("#projected").textContent = n ? "projected ≈ " + n.toLocaleString() + " requests" : "";
   const wm = cfg?.watermark;
@@ -187,6 +224,8 @@ function buildRunForm() {
 }
 
 $('[name="warmup"]').addEventListener("change", refreshProjection);
+$('[name="cache_probe"]').addEventListener("change", refreshCmdPreview);
+$('[name="tags"]').addEventListener("input", refreshCmdPreview);
 
 $("#start").addEventListener("submit", (e) => {
   e.preventDefault();
@@ -198,14 +237,7 @@ $("#start").addEventListener("submit", (e) => {
   for (let l = lo; l <= hi; l++) levels.push(l);
   const contexts = [...e.target.querySelectorAll("#ctx-checks input:checked")].map((i) => +i.value);
   const models = selectedModels();
-  // client-side mash-up: freeform tags + topology context as key=value tags
-  const tags = (e.target.elements.tags.value || "").split(",").map((s) => s.trim()).filter(Boolean);
-  const t = cfg?.topology || {};
-  if (t.engine) tags.push("engine=" + t.engine);
-  if (t.hostname) tags.push("hostname=" + t.hostname);
-  if (t.os) tags.push("os=" + t.os);
-  if (t.gpu) tags.push("gpu=" + t.gpu);
-  for (const m of models) tags.push("model=" + m);
+  const tags = runTags(models);
   const body = {
     levels, contexts,
     runs: Number(runsSlider.get()),
@@ -394,22 +426,33 @@ let cmpSelected = new Set();  // selected run ids
 
 $("#cmp-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
 
-async function loadCompare(force) {
+// fetch run index + every missing report detail (shared by Compare and 3D)
+async function ensureCmpData() {
+  const index = await api("runs");
+  if (!cmpData) {
+    cmpData = { index, details: new Map() };
+    cmpSelected = new Set(index.map((r) => r.id));
+  } else {
+    // re-fetch the index on every open so runs that finished since the
+    // last visit show up; details are stable per run id, fetch only new
+    const known = new Set(cmpData.index.map((r) => r.id));
+    cmpData.index = index;
+    for (const r of index) if (!known.has(r.id)) cmpSelected.add(r.id);
+  }
+  const missing = cmpData.index.filter((r) => !cmpData.details.has(r.id));
+  await Promise.all(missing.map(async (r) => {
+    try { cmpData.details.set(r.id, (await api("runs/" + encodeURIComponent(r.id))).report || null); }
+    catch { cmpData.details.set(r.id, null); }
+  }));
+}
+
+async function loadCompare() {
   const msg = $("#cmp-msg");
   msg.textContent = ""; msg.className = "msg";
   try {
-    if (force || !cmpData) {
-      msg.textContent = "Loading…";
-      const index = await api("runs");
-      const details = new Map();
-      await Promise.all(index.map(async (r) => {
-        try { details.set(r.id, (await api("runs/" + encodeURIComponent(r.id))).report || null); }
-        catch { details.set(r.id, null); }
-      }));
-      cmpData = { index, details };
-      cmpSelected = new Set(index.map((r) => r.id));
-      msg.textContent = "";
-    }
+    if (!cmpData) msg.textContent = "Loading…";
+    await ensureCmpData();
+    msg.textContent = "";
     cmpBuildSliders();
     cmpRender();
   } catch (err) {
@@ -640,12 +683,185 @@ function cmpRender() {
 
 for (const id of ["#cmp-warmup", "#cmp-probe-f", "#cmp-metric", "#cmp-x", "#cmp-group"])
   $(id).addEventListener("change", cmpRender);
-$("#cmp-refresh").addEventListener("click", () => loadCompare(true));
+$("#cmp-refresh").addEventListener("click", () => loadCompare());
 $("#cmp-all").addEventListener("click", () => {
   for (const r of cmpData.index) cmpSelected.add(r.id);
   cmpRender();
 });
 $("#cmp-none").addEventListener("click", () => { cmpSelected.clear(); cmpRender(); });
+
+// ---------- 3D surface: concurrency (x) × context (z) vs metric (y) ----------
+$("#g3d-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+
+async function loadSurface() {
+  const msg = $("#g3d-msg");
+  msg.textContent = ""; msg.className = "msg";
+  try {
+    if (!cmpData) msg.textContent = "Loading…";
+    await ensureCmpData();
+    msg.textContent = "";
+    g3dPopulateRuns();
+    g3dRender();
+  } catch (err) {
+    if (err.message !== "unauthorized") { msg.textContent = err.message; msg.classList.add("err"); }
+  }
+}
+
+function g3dPopulateRuns() {
+  const sel = $("#g3d-run"), prev = sel.value;
+  sel.innerHTML = cmpData.index.map((r) => {
+    const { known, models } = splitTags(r.tags);
+    const name = (r.models && r.models.length ? r.models : models).join(", ") || "—";
+    return `<option value="${esc(r.id)}">${esc(dateOf(r) + " · " + (known.engine || "—") + " · " + name)}</option>`;
+  }).join("");
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+function g3dRender() {
+  const host = $("#g3d-chart"), legend = $("#g3d-legend");
+  host.innerHTML = ""; legend.innerHTML = "";
+  if (!cmpData) return;
+  const rep = $("#g3d-run").value ? cmpData.details.get($("#g3d-run").value) : null;
+  if (!rep || !Array.isArray(rep.models_detail) || !rep.models_detail.length) {
+    host.innerHTML = '<p class="dim">No grid data for this run — legacy context-suite runs cannot be charted in 3D.</p>';
+    return;
+  }
+  const models = rep.models_detail;
+  const mWrap = $("#g3d-model-wrap"), mSel = $("#g3d-model"), prevM = mSel.value;
+  mWrap.hidden = models.length < 2;
+  mSel.innerHTML = models.map((m) => `<option value="${esc(m.model)}">${esc(m.model)}</option>`).join("");
+  if (prevM && models.some((m) => m.model === prevM)) mSel.value = prevM;
+  const m = models.find((x) => x.model === mSel.value) || models[0];
+  const metric = $("#g3d-metric").value;
+  const mLabel = (CMP_METRICS.find(([v]) => v === metric) || [, metric])[1];
+
+  const ctxs = [...new Set((m.contexts || []).map((c) => +c.context))].sort((a, b) => a - b);
+  const concs = [...new Set((m.contexts || []).flatMap((c) => (c.levels || []).map((l) => +l.concurrency)))].sort((a, b) => a - b);
+  const cell = new Map(); // "ctx|conc" -> mean metric over batches
+  for (const c of m.contexts || []) for (const l of c.levels || []) {
+    const vals = (l.batches || []).map((b) => +b[metric]).filter((v) => !Number.isNaN(v));
+    if (!vals.length) continue;
+    cell.set(+c.context + "|" + +l.concurrency, { y: vals.reduce((a, b) => a + b, 0) / vals.length, n: vals.length });
+  }
+  if (!cell.size) {
+    host.innerHTML = '<p class="dim">No values for metric ' + esc(mLabel) + " in this run.</p>";
+    return;
+  }
+  const ys = [...cell.values()].map((p) => p.y);
+  const ymax = Math.max(...ys) || 1;
+  const ymin = Math.min(...ys);
+
+  // isometric projection: u = concurrency, v = context, w = metric 0..1
+  const W = 760, H = 440, ox = W / 2, oy = 150, A = 290, B = 110, C = 140;
+  const P = (u, v, w) => [ox + (u - v) * A, oy + (u + v) * B - w * C];
+  const pt = (u, v, w) => P(u, v, w).map((n) => n.toFixed(1)).join(",");
+  const ui = (x) => (concs.length === 1 ? 0.5 : concs.indexOf(x) / (concs.length - 1));
+  const vi = (z) => (ctxs.length === 1 ? 0.5 : ctxs.indexOf(z) / (ctxs.length - 1));
+  const line = (a, b, stroke, extra = "") =>
+    `<polyline points="${pt(...a)} ${pt(...b)}" fill="none" stroke="${stroke}"${extra}/>`;
+
+  // value coloring: green = good; for latency/failure metrics lower is better
+  const colorOn = $("#g3d-color").checked;
+  const lowerBetter = ["ttft_p50_s", "e2e_p50_s", "wall_s", "failed"].includes(metric);
+  const span = (ymax - ymin) || 1;
+  const colorFor = (yv) => {
+    if (!colorOn) return null;
+    let t = (yv - ymin) / span;
+    if (lowerBetter) t = 1 - t;
+    const c = [229, 72, 77].map((r, i) => Math.round(r + ([70, 167, 88][i] - r) * t));
+    return `rgb(${c[0]},${c[1]},${c[2]})`;
+  };
+
+  const svg = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="3D metric surface">`];
+
+  // floor grid + metric axis (near-white)
+  for (const x of concs) { const u = ui(x); svg.push(line([u, 0, 0], [u, 1, 0], "rgba(230,235,240,.25)")); }
+  for (const z of ctxs) { const v = vi(z); svg.push(line([0, v, 0], [1, v, 0], "rgba(230,235,240,.25)")); }
+  svg.push(line([0, 0, 0], [0, 0, 1], "rgba(230,235,240,.55)"));
+  for (let g = 0; g <= 4; g++) {
+    const [tx, ty] = P(0, 0, g / 4);
+    svg.push(`<text x="${(tx - 8).toFixed(1)}" y="${(ty + 4).toFixed(1)}" text-anchor="end" class="tick">${fmt(ymax * g / 4, ymax >= 100 ? 0 : 1)}</text>`);
+  }
+  svg.push(`<text x="${(ox + 10).toFixed(1)}" y="${(oy - C + 4).toFixed(1)}" class="tick">${esc(mLabel)}</text>`);
+
+  // drop lines: trace each point down to the floor grid
+  for (const [k, p] of cell) {
+    const [z, x] = k.split("|").map(Number);
+    svg.push(line([ui(x), vi(z), p.y / ymax], [ui(x), vi(z), 0],
+      colorFor(p.y) || "var(--accent-line)", ' stroke-width="1" stroke-opacity=".4"'));
+  }
+
+  // wireframe surface, split where combos are missing (skipped levels)
+  const segs = (list) => {
+    const out = []; let cur = [];
+    for (const p of list) {
+      if (p) cur.push(p);
+      else { if (cur.length > 1) out.push(cur); cur = []; }
+    }
+    if (cur.length > 1) out.push(cur);
+    return out;
+  };
+  const wirePoly = (s) => {
+    const stroke = colorFor(s.reduce((a, p) => a + p[3], 0) / s.length);
+    return `<polyline points="${s.map((p) => pt(p[0], p[1], p[2])).join(" ")}" fill="none"` +
+      (stroke ? ` stroke="${stroke}" stroke-opacity=".7"` : ' stroke="var(--accent-line)"') +
+      ` stroke-width="1.5"/>`;
+  };
+  for (const z of ctxs) {
+    const v = vi(z);
+    for (const s of segs(concs.map((x) => { const p = cell.get(z + "|" + x); return p ? [ui(x), v, p.y / ymax, p.y] : null; })))
+      svg.push(wirePoly(s));
+  }
+  for (const x of concs) {
+    const u = ui(x);
+    for (const s of segs(ctxs.map((z) => { const p = cell.get(z + "|" + x); return p ? [u, vi(z), p.y / ymax, p.y] : null; })))
+      svg.push(wirePoly(s));
+  }
+
+  // tick labels: concurrency along the front-left edge, context along the front-right edge
+  const cStep = Math.ceil(concs.length / 10), zStep = Math.ceil(ctxs.length / 8);
+  concs.forEach((x, i) => {
+    if (i % cStep) return;
+    const [tx, ty] = P(ui(x), 1.14, 0);
+    svg.push(`<text x="${tx.toFixed(1)}" y="${(ty + 4).toFixed(1)}" text-anchor="middle" class="tick">${x}</text>`);
+  });
+  ctxs.forEach((z, i) => {
+    if (i % zStep) return;
+    const [tx, ty] = P(1.14, vi(z), 0);
+    svg.push(`<text x="${tx.toFixed(1)}" y="${(ty + 4).toFixed(1)}" text-anchor="middle" class="tick">${fmtCtx(z)}</text>`);
+  });
+  const [cx1, cy1] = P(0.5, 1.36, 0), [cx2, cy2] = P(1.36, 0.5, 0);
+  svg.push(`<text x="${cx1.toFixed(1)}" y="${(cy1 + 4).toFixed(1)}" text-anchor="middle" class="tick">concurrency</text>`);
+  svg.push(`<text x="${cx2.toFixed(1)}" y="${(cy2 + 4).toFixed(1)}" text-anchor="middle" class="tick">context (tokens)</text>`);
+
+  // points, far to near
+  const pts = [...cell.entries()].map(([k, p]) => {
+    const [z, x] = k.split("|").map(Number);
+    return { x, z, ...p, u: ui(x), v: vi(z) };
+  }).sort((a, b) => (a.u + a.v) - (b.u + b.v));
+  for (const p of pts) {
+    const [px, py] = P(p.u, p.v, p.y / ymax);
+    svg.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="${colorFor(p.y) || "var(--accent)"}"${colorOn ? ' fill-opacity=".85"' : ""}>` +
+      `<title>${esc(fmtCtx(p.z) + " ctx × conc " + p.x + ": " + fmt(p.y, 2) + " (mean of " + p.n + " batch" + (p.n === 1 ? "" : "es") + ")")}</title></circle>`);
+  }
+  svg.push("</svg>");
+  host.innerHTML = svg.join("");
+  const run = cmpData.index.find((r) => r.id === $("#g3d-run").value);
+  const chip = document.createElement("span");
+  chip.className = "chip";
+  chip.innerHTML = `<span class="sw" style="background:var(--accent)"></span>${esc((run ? dateOf(run) + " · " : "") + m.model + " · " + mLabel)}`;
+  legend.appendChild(chip);
+  if (colorOn) {
+    const grad = document.createElement("span");
+    grad.className = "chip";
+    grad.innerHTML = `<span class="sw" style="background:linear-gradient(90deg, rgb(229,72,77), rgb(70,167,88))"></span>${esc(lowerBetter ? "green = low, red = high" : "green = high, red = low")}`;
+    legend.appendChild(grad);
+  }
+}
+
+for (const id of ["#g3d-run", "#g3d-model", "#g3d-metric", "#g3d-color"])
+  $(id).addEventListener("change", g3dRender);
+$("#g3d-refresh").addEventListener("click", loadSurface);
 
 // ---------- boot ----------
 async function boot() {

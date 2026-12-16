@@ -36,6 +36,7 @@
         <button type="button" role="tab" data-t="run" aria-selected="true">Run</button>
         <button type="button" role="tab" data-t="results" aria-selected="false">Results</button>
         <button type="button" role="tab" data-t="compare" aria-selected="false">Compare</button>
+        <button type="button" role="tab" data-t="surface" aria-selected="false">3D</button>
       </div>
       <span class="grow"></span>
     </nav>
@@ -77,6 +78,10 @@
           <div class="row proj-row">
             <span class="projected" id="projected" aria-live="polite"></span>
             <span class="banner warn" id="watermark-warn" hidden></span>
+          </div>
+          <div class="field">
+            <span class="lbl">Command preview <span class="u">as exec'd inside the bench container</span></span>
+            <pre id="cmd-preview" class="cmd-preview"></pre>
           </div>
           <div class="row">
             <button type="submit" class="btn" id="go">Start</button>
@@ -168,6 +173,23 @@
             <span class="msg" id="cmp-msg" aria-live="polite"></span>
           </div>
         </div>
+      </section>
+
+      <!-- 3D surface: concurrency x context vs one metric -->
+      <section class="pane" id="p-surface" role="tabpanel" hidden>
+        <div class="row cmp-toolbar">
+          <label>Run <select id="g3d-run"></select></label>
+          <label id="g3d-model-wrap" hidden>Model <select id="g3d-model"></select></label>
+          <label>Metric <select id="g3d-metric"></select></label>
+          <label class="check"><input type="checkbox" id="g3d-color"> color by value</label>
+          <span class="grow"></span>
+          <button type="button" class="btn ghost sm" id="g3d-refresh">Refresh</button>
+        </div>
+        <div class="fieldset">
+          <div id="g3d-chart" class="cmp-chart" aria-live="polite"></div>
+          <div class="chips" id="g3d-legend"></div>
+        </div>
+        <span class="msg" id="g3d-msg" aria-live="polite"></span>
       </section>
     </div>
   </section>
