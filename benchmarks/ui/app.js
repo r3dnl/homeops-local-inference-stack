@@ -65,9 +65,11 @@ $("#tabs").addEventListener("click", (e) => {
   $("#p-results").hidden = b.dataset.t !== "results";
   $("#p-compare").hidden = b.dataset.t !== "compare";
   $("#p-surface").hidden = b.dataset.t !== "surface";
+  $("#p-timeline").hidden = b.dataset.t !== "timeline";
   if (b.dataset.t === "results") loadResults();
   if (b.dataset.t === "compare") loadCompare();
   if (b.dataset.t === "surface") loadSurface();
+  if (b.dataset.t === "timeline") loadTimeline();
 });
 
 // ---------- run form ----------
@@ -407,17 +409,25 @@ async function showDetail(id, tr) {
 }
 
 // ---------- compare ----------
+// [value, label, definition] — the definition shows next to the metric select
 const CMP_METRICS = [
-  ["output_tps", "Output t/s"],
-  ["total_tps", "Total t/s"],
-  ["req_s", "Req/s"],
-  ["ttft_p50_s", "TTFT p50 (s)"],
-  ["e2e_p50_s", "E2E p50 (s)"],
-  ["decode_tps_mean", "Decode t/s"],
-  ["eff_concurrency", "Eff. concurrency"],
-  ["wall_s", "Wall (s)"],
-  ["failed", "Failed requests"],
+  ["output_tps", "Output t/s", "completion tokens ÷ batch wall time — whole-batch throughput (all concurrent streams combined)"],
+  ["total_tps", "Total t/s", "(prompt + completion) tokens ÷ batch wall time — whole-batch throughput"],
+  ["req_s", "Req/s", "completed requests ÷ batch wall time — whole-batch rate"],
+  ["ttft_p50_s", "TTFT p50 (s)", "median time-to-first-token across the batch's requests"],
+  ["e2e_p50_s", "E2E p50 (s)", "median end-to-end latency across the batch's requests"],
+  ["decode_tps_mean", "Decode t/s", "mean of each request's own decode speed (per agent)"],
+  ["prefill_tps_mean", "Prefill t/s", "mean of each request's prompt-processing speed (prompt tokens ÷ time-to-first-token, per agent)"],
+  ["eff_concurrency", "Eff. concurrency", "mean number of requests in flight during the batch"],
+  ["wall_s", "Wall (s)", "wall time of one batch of concurrent requests"],
+  ["failed", "Failed requests", "requests that failed in the batch"],
 ];
+
+function syncMetricDefs() {
+  const def = (v) => (CMP_METRICS.find(([m]) => m === v) || [])[2] || "";
+  $("#cmp-metric-def").textContent = def($("#cmp-metric").value);
+  $("#g3d-metric-def").textContent = def($("#g3d-metric").value);
+}
 const CMP_COLORS = ["#F2662B", "#A3B84B", "#E9C341", "#D93A5B", "#6E9CC9", "#FFB547", "#9C6ADE", "#4FC3F7", "#7BD88F", "#F48FB1"];
 let cmpData = null;           // {index: run[], details: Map<id, report|null>}
 let cmpSliders = null;        // {conc, ctx|null}
@@ -426,12 +436,33 @@ let cmpSelected = new Set();  // selected run ids
 
 $("#cmp-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
 
+// combo-level prefill mean, derived from persisted per-request values so the
+// metric renders on runs recorded before the field existed
+function injectPrefill(rep) {
+  if (!rep || !Array.isArray(rep.models_detail) || !Array.isArray(rep.requests)) return;
+  const sums = new Map();
+  for (const r of rep.requests) {
+    if (r.role !== "timed" || r.error || !(r.prefill_tps > 0)) continue;
+    const k = `${r.model}|${+r.context}|${+r.level}`;
+    const s = sums.get(k) || [0, 0];
+    s[0] += r.prefill_tps; s[1]++;
+    sums.set(k, s);
+  }
+  for (const m of rep.models_detail) for (const c of m.contexts || []) for (const l of c.levels || []) {
+    const s = sums.get(`${m.model}|${+c.context}|${+l.concurrency}`);
+    if (!s || !s[1]) continue;
+    const avg = s[0] / s[1];
+    for (const b of l.batches || []) if (b.prefill_tps_mean == null) b.prefill_tps_mean = avg;
+  }
+}
+
 // fetch run index + every missing report detail (shared by Compare and 3D)
 async function ensureCmpData() {
   const index = await api("runs");
   if (!cmpData) {
     cmpData = { index, details: new Map() };
-    cmpSelected = new Set(index.map((r) => r.id));
+    // default: only the latest run selected (server sorts index newest-first)
+    cmpSelected = new Set(index.length ? [index[0].id] : []);
   } else {
     // re-fetch the index on every open so runs that finished since the
     // last visit show up; details are stable per run id, fetch only new
@@ -441,8 +472,11 @@ async function ensureCmpData() {
   }
   const missing = cmpData.index.filter((r) => !cmpData.details.has(r.id));
   await Promise.all(missing.map(async (r) => {
-    try { cmpData.details.set(r.id, (await api("runs/" + encodeURIComponent(r.id))).report || null); }
-    catch { cmpData.details.set(r.id, null); }
+    try {
+      const rep = (await api("runs/" + encodeURIComponent(r.id))).report || null;
+      injectPrefill(rep);
+      cmpData.details.set(r.id, rep);
+    } catch { cmpData.details.set(r.id, null); }
   }));
 }
 
@@ -682,7 +716,7 @@ function cmpRender() {
 }
 
 for (const id of ["#cmp-warmup", "#cmp-probe-f", "#cmp-metric", "#cmp-x", "#cmp-group"])
-  $(id).addEventListener("change", cmpRender);
+  $(id).addEventListener("change", () => { syncMetricDefs(); cmpRender(); });
 $("#cmp-refresh").addEventListener("click", () => loadCompare());
 $("#cmp-all").addEventListener("click", () => {
   for (const r of cmpData.index) cmpSelected.add(r.id);
@@ -692,6 +726,7 @@ $("#cmp-none").addEventListener("click", () => { cmpSelected.clear(); cmpRender(
 
 // ---------- 3D surface: concurrency (x) × context (z) vs metric (y) ----------
 $("#g3d-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
+syncMetricDefs();
 
 async function loadSurface() {
   const msg = $("#g3d-msg");
@@ -841,8 +876,9 @@ function g3dRender() {
   }).sort((a, b) => (a.u + a.v) - (b.u + b.v));
   for (const p of pts) {
     const [px, py] = P(p.u, p.v, p.y / ymax);
-    svg.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="${colorFor(p.y) || "var(--accent)"}"${colorOn ? ' fill-opacity=".85"' : ""}>` +
-      `<title>${esc(fmtCtx(p.z) + " ctx × conc " + p.x + ": " + fmt(p.y, 2) + " (mean of " + p.n + " batch" + (p.n === 1 ? "" : "es") + ")")}</title></circle>`);
+    const tip = `${fmtCtx(p.z)} ctx × conc ${p.x}: ${fmt(p.y, 2)} (mean of ${p.n} batch${p.n === 1 ? "" : "es"})`;
+    // transparent stroke widens the hover hit area around the small dot
+    svg.push(`<circle cx="${px.toFixed(1)}" cy="${py.toFixed(1)}" r="3.5" fill="${colorFor(p.y) || "var(--accent)"}"${colorOn ? ' fill-opacity=".85"' : ""} stroke="transparent" stroke-width="10" data-tip="${esc(tip)}"/>`);
   }
   svg.push("</svg>");
   host.innerHTML = svg.join("");
@@ -857,11 +893,187 @@ function g3dRender() {
     grad.innerHTML = `<span class="sw" style="background:linear-gradient(90deg, rgb(229,72,77), rgb(70,167,88))"></span>${esc(lowerBetter ? "green = low, red = high" : "green = high, red = low")}`;
     legend.appendChild(grad);
   }
+
+  // instant hover tooltip on points (the native <title> tooltip was slow to appear)
+  const tipEl = document.createElement("div");
+  tipEl.className = "chart-tip";
+  tipEl.hidden = true;
+  host.appendChild(tipEl);
+  for (const c of host.querySelectorAll("circle[data-tip]")) {
+    c.addEventListener("mouseenter", () => { tipEl.textContent = c.dataset.tip; tipEl.hidden = false; });
+    c.addEventListener("mousemove", (e) => {
+      const r = host.getBoundingClientRect();
+      tipEl.style.left = Math.max(4, Math.min(e.clientX - r.left + 14, r.width - 250)) + "px";
+      tipEl.style.top = (e.clientY - r.top + 14) + "px";
+    });
+    c.addEventListener("mouseleave", () => { tipEl.hidden = true; });
+  }
 }
 
 for (const id of ["#g3d-run", "#g3d-model", "#g3d-metric", "#g3d-color"])
-  $(id).addEventListener("change", g3dRender);
+  $(id).addEventListener("change", () => { syncMetricDefs(); g3dRender(); });
 $("#g3d-refresh").addEventListener("click", loadSurface);
+
+// ---------- timeline: where wall time went (stacked per combo / gantt per request) ----------
+const TL_MEAN = (a) => a.reduce((x, y) => x + y, 0) / (a.length || 1);
+
+function tlPopulateRuns() {
+  const sel = $("#tl-run"), prev = sel.value;
+  sel.innerHTML = cmpData.index.map((r) => {
+    const { known, models } = splitTags(r.tags);
+    const name = (r.models && r.models.length ? r.models : models).join(", ") || "—";
+    return `<option value="${esc(r.id)}">${esc(dateOf(r) + " · " + (known.engine || "—") + " · " + name)}</option>`;
+  }).join("");
+  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+}
+
+function tlTimed(rep) {
+  return (rep && Array.isArray(rep.requests))
+    ? rep.requests.filter((r) => r.role === "timed" && !r.error)
+    : [];
+}
+
+async function loadTimeline() {
+  const msg = $("#tl-msg");
+  msg.textContent = ""; msg.className = "msg";
+  try {
+    if (!cmpData) msg.textContent = "Loading…";
+    await ensureCmpData();
+    msg.textContent = "";
+    tlPopulateRuns();
+    tlRender();
+  } catch (err) {
+    if (err.message !== "unauthorized") { msg.textContent = err.message; msg.classList.add("err"); }
+  }
+}
+
+function tlRender() {
+  const host = $("#tl-chart"), legend = $("#tl-legend"), def = $("#tl-def");
+  host.innerHTML = ""; legend.innerHTML = "";
+  if (!cmpData) return;
+  const rep = $("#tl-run").value ? cmpData.details.get($("#tl-run").value) : null;
+  const all = tlTimed(rep);
+  if (!all.length) {
+    host.innerHTML = '<p class="dim">No timed requests for this run — nothing to chart.</p>';
+    def.textContent = "";
+    return;
+  }
+  const models = [...new Set(all.map((r) => r.model))];
+  const mWrap = $("#tl-model-wrap"), mSel = $("#tl-model"), prevM = mSel.value;
+  mWrap.hidden = models.length < 2;
+  mSel.innerHTML = models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  if (prevM && models.includes(prevM)) mSel.value = prevM;
+  const reqs = models.length < 2 ? all : all.filter((r) => r.model === mSel.value);
+
+  const view = $("#tl-view").value;
+  def.textContent = view === "gantt"
+    ? "Gantt — one bar per timed request split into prefill (to first token) and decode; x-axis is seconds from this run's first timed request."
+    : "Stacked — mean seconds per combo (context × concurrency): prefill (time-to-first-token) + decode (generation), showing how the prefill/decode balance shifts across the grid.";
+  if (view === "gantt") tlGantt(host, legend, reqs);
+  else tlStacked(host, legend, reqs);
+}
+
+function tlLegend(legend, pairs) {
+  for (const [color, label] of pairs) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.innerHTML = `<span class="sw" style="background:${color}"></span>${esc(label)}`;
+    legend.appendChild(chip);
+  }
+}
+
+function tlAttachTips(host) {
+  const tipEl = document.createElement("div");
+  tipEl.className = "chart-tip";
+  tipEl.hidden = true;
+  host.appendChild(tipEl);
+  for (const el of host.querySelectorAll("[data-tip]")) {
+    el.addEventListener("mouseenter", () => { tipEl.textContent = el.dataset.tip; tipEl.hidden = false; });
+    el.addEventListener("mousemove", (e) => {
+      const r = host.getBoundingClientRect();
+      tipEl.style.left = Math.max(4, Math.min(e.clientX - r.left + 14, r.width - 250)) + "px";
+      tipEl.style.top = (e.clientY - r.top + host.scrollTop + 14) + "px";
+    });
+    el.addEventListener("mouseleave", () => { tipEl.hidden = true; });
+  }
+}
+
+function tlStacked(host, legend, reqs) {
+  const combos = new Map();
+  for (const r of reqs) {
+    const k = `${+r.context}|${+r.level}`;
+    const c = combos.get(k) || { ctx: +r.context, level: +r.level, pf: [], dc: [] };
+    c.pf.push(r.ttft_s || 0);
+    c.dc.push(Math.max(0, (r.e2e_s || 0) - (r.ttft_s || 0)));
+    combos.set(k, c);
+  }
+  const rows = [...combos.values()]
+    .sort((a, b) => a.ctx - b.ctx || a.level - b.level)
+    .map((c) => ({ ctx: c.ctx, level: c.level, n: c.pf.length, pf: TL_MEAN(c.pf), dc: TL_MEAN(c.dc) }));
+  const maxT = Math.max(...rows.map((c) => c.pf + c.dc), 0.001);
+  const rowH = 24, gap = 8, L = 96, R = 60, T = 34, B = 34;
+  const W = 760, iw = W - L - R;
+  const H = T + rows.length * (rowH + gap) + B;
+  const x = (s) => L + (s / maxT) * iw;
+  const svg = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="stacked prefill vs decode time per combo">`];
+  for (let g = 0; g <= 4; g++) {
+    const v = (maxT / 4) * g;
+    svg.push(`<line x1="${x(v).toFixed(1)}" y1="${T - 8}" x2="${x(v).toFixed(1)}" y2="${H - B}" stroke="var(--line-soft)"/>`);
+    svg.push(`<text x="${x(v).toFixed(1)}" y="${H - B + 18}" text-anchor="middle" class="tick">${fmt(v, v < 10 ? 1 : 0)}s</text>`);
+  }
+  rows.forEach((c, i) => {
+    const y = T + i * (rowH + gap);
+    const tip = `${fmtCtx(c.ctx)} ctx × conc ${c.level}: prefill ${fmt(c.pf, 2)}s + decode ${fmt(c.dc, 2)}s = ${fmt(c.pf + c.dc, 2)}s (mean of ${c.n} req)`;
+    svg.push(`<text x="${L - 8}" y="${(y + rowH / 2 + 4).toFixed(1)}" text-anchor="end" class="tick">${esc(fmtCtx(c.ctx) + " × " + c.level)}</text>`);
+    svg.push(`<rect x="${L.toFixed(1)}" y="${y}" width="${Math.max(0, x(c.pf) - L).toFixed(1)}" height="${rowH}" rx="2" fill="var(--accent)" data-tip="${esc(tip)}"/>`);
+    svg.push(`<rect x="${x(c.pf).toFixed(1)}" y="${y}" width="${Math.max(0, x(c.pf + c.dc) - x(c.pf)).toFixed(1)}" height="${rowH}" rx="2" fill="#4FC3F7" data-tip="${esc(tip)}"/>`);
+    svg.push(`<text x="${(x(c.pf + c.dc) + 6).toFixed(1)}" y="${(y + rowH / 2 + 4).toFixed(1)}" class="tick">${fmt(c.pf + c.dc, 2)}s</text>`);
+  });
+  svg.push("</svg>");
+  host.innerHTML = svg.join("");
+  tlLegend(legend, [["var(--accent)", "prefill (TTFT)"], ["#4FC3F7", "decode"]]);
+  tlAttachTips(host);
+}
+
+function tlGantt(host, legend, reqs) {
+  const withT = reqs.filter((r) => r.start_abs != null && r.end_abs != null);
+  if (!withT.length) {
+    host.innerHTML = '<p class="dim">Gantt needs per-request start/end timestamps, which this run predates. Re-run the benchmark to record them.</p>';
+    return;
+  }
+  const t0 = Math.min(...withT.map((r) => r.start_abs));
+  const rows = withT.slice().sort((a, b) => (a.start_abs - b.start_abs) || (+a.context - +b.context) || (+a.level - +b.level));
+  const rowH = 15, gap = 3, L = 104, R = 24, T = 34, B = 34;
+  const W = 760, iw = W - L - R;
+  const H = T + rows.length * (rowH + gap) + B;
+  const tMax = Math.max(...rows.map((r) => r.end_abs - t0), 0.001);
+  const x = (s) => L + (s / tMax) * iw;
+  const svg = [`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="gantt of request time from run start">`];
+  for (let g = 0; g <= 4; g++) {
+    const v = (tMax / 4) * g;
+    svg.push(`<line x1="${x(v).toFixed(1)}" y1="${T - 8}" x2="${x(v).toFixed(1)}" y2="${H - B}" stroke="var(--line-soft)"/>`);
+    svg.push(`<text x="${x(v).toFixed(1)}" y="${H - B + 18}" text-anchor="middle" class="tick">${fmt(v, v < 10 ? 1 : 0)}s</text>`);
+  }
+  rows.forEach((r, i) => {
+    const y = T + i * (rowH + gap);
+    const off = r.start_abs - t0;
+    const dur = Math.max(0.0001, r.end_abs - r.start_abs);
+    const pf = Math.min(r.ttft_s || 0, dur);
+    const xOff = x(off), xMid = x(off + pf), xEnd = x(off + dur);
+    const tip = `${fmtCtx(r.context)} ctx × conc ${r.level} · batch ${r.batch}: prefill ${fmt(pf, 2)}s + decode ${fmt(dur - pf, 2)}s, started +${fmt(off, 2)}s (e2e ${fmt(r.e2e_s, 2)}s)`;
+    svg.push(`<text x="${L - 8}" y="${(y + rowH / 2 + 4).toFixed(1)}" text-anchor="end" class="tick">${esc(fmtCtx(r.context) + " × " + r.level)}</text>`);
+    svg.push(`<rect x="${xOff.toFixed(1)}" y="${y}" width="${Math.max(1, xMid - xOff).toFixed(1)}" height="${rowH}" rx="2" fill="var(--accent)" data-tip="${esc(tip)}"/>`);
+    svg.push(`<rect x="${xMid.toFixed(1)}" y="${y}" width="${Math.max(1, xEnd - xMid).toFixed(1)}" height="${rowH}" rx="2" fill="#4FC3F7" data-tip="${esc(tip)}"/>`);
+  });
+  svg.push("</svg>");
+  host.innerHTML = svg.join("");
+  tlLegend(legend, [["var(--accent)", "prefill (TTFT)"], ["#4FC3F7", "decode"]]);
+  tlAttachTips(host);
+}
+
+for (const id of ["#tl-run", "#tl-model", "#tl-view"])
+  $(id).addEventListener("change", tlRender);
+$("#tl-refresh").addEventListener("click", loadTimeline);
 
 // ---------- boot ----------
 async function boot() {

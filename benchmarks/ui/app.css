@@ -148,6 +148,12 @@ tbody tr.sel td { background: rgba(255, 122, 61, .06); }
 .cmp-runs { flex-direction: column; align-items: stretch; gap: 6px; max-height: 240px; overflow: auto; }
 .cmp-runs label.check { text-transform: none; letter-spacing: 0; }
 .cmp-toolbar { flex-wrap: wrap; gap: 10px 18px; }
+.metric-def { margin: 0 0 10px; min-height: 15px; }
+.cmp-chart { position: relative; }
+.tl-scroll { overflow-y: auto; max-height: 72vh; }
+.chart-tip { position: absolute; z-index: 5; pointer-events: none; white-space: nowrap;
+  background: var(--basalt-800); border: 1px solid var(--line); border-radius: 8px;
+  padding: 5px 9px; font: 400 11.5px/1.4 var(--font-mono); color: var(--fg-2); }
 .cmp-toolbar label { display: flex; align-items: baseline; gap: 8px;
   font: 500 11px/1.4 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-2); }
 .cmp-toolbar select, .cmp-side select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px;

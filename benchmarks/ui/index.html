@@ -37,6 +37,7 @@
         <button type="button" role="tab" data-t="results" aria-selected="false">Results</button>
         <button type="button" role="tab" data-t="compare" aria-selected="false">Compare</button>
         <button type="button" role="tab" data-t="surface" aria-selected="false">3D</button>
+        <button type="button" role="tab" data-t="timeline" aria-selected="false">Timeline</button>
       </div>
       <span class="grow"></span>
     </nav>
@@ -158,6 +159,7 @@
               <span class="grow"></span>
               <button type="button" class="btn ghost sm" id="cmp-refresh">Refresh</button>
             </div>
+            <div class="metric-def"><span class="u" id="cmp-metric-def"></span></div>
             <div class="fieldset">
               <div id="cmp-chart" class="cmp-chart" aria-live="polite"></div>
               <div class="chips" id="cmp-legend"></div>
@@ -181,15 +183,38 @@
           <label>Run <select id="g3d-run"></select></label>
           <label id="g3d-model-wrap" hidden>Model <select id="g3d-model"></select></label>
           <label>Metric <select id="g3d-metric"></select></label>
-          <label class="check"><input type="checkbox" id="g3d-color"> color by value</label>
+          <label class="check"><input type="checkbox" id="g3d-color" checked> color by value</label>
           <span class="grow"></span>
           <button type="button" class="btn ghost sm" id="g3d-refresh">Refresh</button>
         </div>
+        <div class="metric-def"><span class="u" id="g3d-metric-def"></span></div>
         <div class="fieldset">
           <div id="g3d-chart" class="cmp-chart" aria-live="polite"></div>
           <div class="chips" id="g3d-legend"></div>
         </div>
         <span class="msg" id="g3d-msg" aria-live="polite"></span>
+      </section>
+
+      <!-- timeline: where wall time went, per combo (stacked) or per request (gantt) -->
+      <section class="pane" id="p-timeline" role="tabpanel" hidden>
+        <div class="row cmp-toolbar">
+          <label>Run <select id="tl-run"></select></label>
+          <label id="tl-model-wrap" hidden>Model <select id="tl-model"></select></label>
+          <label>View
+            <select id="tl-view">
+              <option value="stacked">stacked bars — time per combo</option>
+              <option value="gantt">Gantt — per request</option>
+            </select>
+          </label>
+          <span class="grow"></span>
+          <button type="button" class="btn ghost sm" id="tl-refresh">Refresh</button>
+        </div>
+        <div class="metric-def"><span class="u" id="tl-def"></span></div>
+        <div class="fieldset">
+          <div id="tl-chart" class="cmp-chart tl-scroll" aria-live="polite"></div>
+          <div class="chips" id="tl-legend"></div>
+        </div>
+        <span class="msg" id="tl-msg" aria-live="polite"></span>
       </section>
     </div>
   </section>

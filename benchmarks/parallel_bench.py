@@ -580,7 +580,7 @@ def main():
         {k: r[k] for k in ("model", "context", "level", "batch", "role", "seed",
                            "prompt_tokens", "completion_tokens", "ttft_s",
                            "prefill_tps", "decode_tps", "e2e_s", "e2e_tps",
-                           "error")}
+                           "start_abs", "end_abs", "error")}
         for r in all_requests
     ]
     report = {
