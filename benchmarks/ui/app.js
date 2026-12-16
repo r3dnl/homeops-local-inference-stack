@@ -381,6 +381,13 @@ async function showDetail(id, tr) {
     d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: "No report JSON stored for this run." }));
     return;
   }
+  if (rep.rerun_of) {
+    // a rerun copies the source report and re-fires ONLY the failed
+    // requests — say so, the full grid otherwise looks like a fresh run
+    const n = (rep.requests || []).filter((r) => r.rerun).length;
+    d.appendChild(Object.assign(document.createElement("p"), { className: "meta",
+      textContent: `Rerun of ${rep.rerun_of}: only the ${n} failed request${n === 1 ? "" : "s"} were re-fired; every other number is carried over from the source run.` }));
+  }
 
   if (Array.isArray(rep.models_detail)) {
     // unified grid report: one collapsible section per model, first expanded
@@ -454,7 +461,9 @@ function syncMetricDefs() {
   $("#cmp-metric-def").textContent = def($("#cmp-metric").value);
   $("#g3d-metric-def").textContent = def($("#g3d-metric").value);
 }
-const CMP_COLORS = ["#F2662B", "#A3B84B", "#E9C341", "#D93A5B", "#6E9CC9", "#FFB547", "#9C6ADE", "#4FC3F7", "#7BD88F", "#F48FB1"];
+// Tableau-10 style: hues far apart so model base colors stay distinct even
+// when run-shading lightens them (old red/orange and yellow/green pairs collided)
+const CMP_COLORS = ["#4E79A7", "#F28E2B", "#59A14F", "#E15759", "#B07AA1", "#76B7B2", "#EDC949", "#FF9DA9", "#8CD17D", "#BAB0AC"];
 let cmpData = null;           // {index: run[], details: Map<id, report|null>}
 let cmpSliders = null;        // {conc, ctx|null}
 let cmpCtxValues = [];        // sorted observed contexts
