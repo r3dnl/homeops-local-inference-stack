@@ -20,6 +20,9 @@ server {
 
     # Everything else is the GUI itself.
     location / {
+        # UI files are bind-mounted and edited live: never let the browser
+        # keep a stale app.js/index.html between refreshes.
+        add_header Cache-Control "no-store" always;
         try_files $uri $uri/ /index.html;
     }
 }
