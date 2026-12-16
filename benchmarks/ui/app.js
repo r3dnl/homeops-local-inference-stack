@@ -304,6 +304,8 @@ async function loadResults() {
       tr.innerHTML =
         "<td>" + esc(dateOf(r)) + "</td>" +
         '<td class="' + st.cls + '">' + esc(st.label) + "</td>" +
+        '<td class="' + (r.failed_requests > 0 ? "state-failed" : "") + '">' +
+          (r.failed_requests > 0 ? r.failed_requests : "") + "</td>" +
         "<td>" + esc(known.engine) + "</td>" +
         "<td>" + esc((r.models && r.models.length ? r.models : models).join(", ")) + "</td>" +
         "<td>" + esc((r.contexts || []).map(fmtCtx).join(", ")) + "</td>" +

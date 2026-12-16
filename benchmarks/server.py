@@ -254,6 +254,19 @@ def context_medians(report: dict) -> dict[str, dict[str, float]]:
     return dict(sorted(out.items()))
 
 
+def count_failed(report: dict) -> int:
+    """Failed requests in a stored report (parallel suite: requests[].error;
+    context suite: runs[].note starting with 'error:')."""
+    reqs = report.get("requests")
+    if isinstance(reqs, list):
+        return sum(1 for r in reqs if isinstance(r, dict) and r.get("error"))
+    runs = report.get("runs")
+    if isinstance(runs, list):
+        return sum(1 for r in runs
+                   if isinstance(r, dict) and str(r.get("note", "")).startswith("error:"))
+    return 0
+
+
 class Run:
     def __init__(self, run_id: str, req: BenchRequest):
         self.id = run_id
@@ -348,6 +361,9 @@ class BenchService:
             entry.setdefault("warmup", bool(report.get("warmup_per_combo")))
             if "tags" not in entry and report.get("tags"):
                 entry["tags"] = list(report["tags"])
+            # retro-fit: old runs.jsonl lines have no failed count, but the
+            # report file does — recompute from it on every scan
+            entry["failed_requests"] = count_failed(report)
             seen[f.stem] = entry
         for entry in seen.values():
             # new records carry a tags list; legacy ones a single tag (jsonl
@@ -382,6 +398,7 @@ class BenchService:
             entry["contexts"] = report.get("context_targets") or []
             entry["levels"] = report.get("concurrency_levels") or []
             entry["warmup"] = bool(report.get("warmup_per_combo"))
+            entry["failed_requests"] = count_failed(report)
         else:
             entry["models"] = run.req.models or []
             entry["contexts"] = run.req.contexts
