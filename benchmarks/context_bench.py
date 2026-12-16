@@ -151,7 +151,11 @@ def fetch_models(base_url: str, headers: dict, timeout_s: float) -> list:
                                  headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=min(timeout_s, 15.0)) as resp:
         data = json.loads(resp.read().decode(errors="replace"))
-    return [{"id": m["id"], "max_model_len": m.get("max_model_len")}
+    # basalt reports its context length as meta.n_ctx; vllm-style engines
+    # use a top-level max_model_len — accept either
+    return [{"id": m["id"],
+             "max_model_len": m.get("max_model_len")
+             or (m.get("meta") or {}).get("n_ctx")}
             for m in data.get("data", [])]
 
 

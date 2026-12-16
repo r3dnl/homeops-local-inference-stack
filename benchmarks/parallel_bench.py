@@ -82,6 +82,7 @@ from context_bench import (
     REPO_ROOT,
     detect_tokenizer,
     discover_models,
+    fetch_models,
     gpu_snapshot,
     http_stream_request,
     load_env_file,
@@ -101,10 +102,28 @@ DEFAULT_INSTRUCTION = (
     "separated by single spaces, and output nothing else."
 )
 DEFAULT_MAX_TOKENS = 256
-# ~265K token KV pool at --gpu-memory-utilization 0.95 (see README).
-# Stale for basalt: its elastic KV ceiling is 8 slots x 262144 = 2097152
-# tokens (startup log "ceiling=..."). Override per run: BENCH_KV_POOL_TOKENS.
+# Fallback KV pool for engines that don't report their own: ~265K tokens at
+# --gpu-memory-utilization 0.95 (see README). basalt reports its elastic
+# ceiling at /v1/status (context.elastic_kv_ceiling) and main() picks it up;
+# BENCH_KV_POOL_TOKENS overrides everything.
 KV_POOL_TOKENS_APPROX = int(os.environ.get("BENCH_KV_POOL_TOKENS", 0)) or 265000
+
+
+def engine_kv_ceiling(base_url: str, headers: dict, timeout_s: float) -> int | None:
+    """Total-token elastic KV ceiling when the engine reports one
+    (basalt: GET /v1/status -> context.elastic_kv_ceiling). None otherwise.
+    """
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(base_url.rstrip("/") + "/v1/status",
+                                 headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=min(timeout_s, 15.0)) as resp:
+            data = json.loads(resp.read().decode(errors="replace"))
+    except Exception:
+        return None
+    n = (data.get("context") or {}).get("elastic_kv_ceiling")
+    return int(n) if n else None
 # Seed offset for the 400 retry pass, so a retry never reuses the exact
 # prefix its failed attempt may have parked in the prefix cache.
 RETRY_SEED_OFFSET = 5000
@@ -483,11 +502,33 @@ def main():
                    else "bearer api-key" if api_key
                    else "keyless (no auth enforced)")
 
+    # KV pool: explicit override wins; else the engine-reported elastic
+    # ceiling (basalt); else the 265K fallback constant
+    global KV_POOL_TOKENS_APPROX
+    pool_env = cfg("BENCH_KV_POOL_TOKENS")
+    if pool_env:
+        KV_POOL_TOKENS_APPROX = int(pool_env)
+    else:
+        ceiling = engine_kv_ceiling(base_url, headers, timeout_s)
+        if ceiling:
+            KV_POOL_TOKENS_APPROX = ceiling
+            print(f"kv pool  : engine-reported elastic KV ceiling "
+                  f"~{ceiling // 1000}K tokens", flush=True)
+
     raw_models = (args.model or cfg("BENCH_MODEL") or "").strip()
     if raw_models:
         wanted = [m.strip() for m in raw_models.split(",") if m.strip()]
         models = [{"id": m, "max_model_len": None} for m in wanted]
         model_note = "explicit"
+        # best-effort: the engine's own per-model context length (basalt
+        # reports meta.n_ctx) keeps the sweep from clamping to MAX_MODEL_LEN
+        try:
+            known = {r["id"]: r.get("max_model_len")
+                     for r in fetch_models(base_url, headers, timeout_s)}
+            for rec in models:
+                rec["max_model_len"] = known.get(rec["id"])
+        except Exception:
+            pass
     else:
         models = discover_models(base_url, headers, timeout_s, "qwen3.8-27b")
         model_note = "discovered via /v1/models"
