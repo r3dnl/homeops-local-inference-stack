@@ -289,10 +289,8 @@ const dateOf = (r) => {
 async function loadResults() {
   const msg = $("#results-msg");
   try {
-    // oldest first (the API returns newest first)
-    const runs = (await api("runs")).sort((a, b) =>
-      String(a.finished_at || a.started_at || a.id)
-        .localeCompare(String(b.finished_at || b.started_at || b.id)));
+    // newest first (the server sorts the index newest-first)
+    const runs = await api("runs");
     const tb = $("#results-table tbody");
     tb.innerHTML = "";
     if (!runs.length) { msg.textContent = "No stored runs yet."; return; }
@@ -305,7 +303,10 @@ async function loadResults() {
         "<td>" + esc(dateOf(r)) + "</td>" +
         '<td class="' + st.cls + '">' + esc(st.label) + "</td>" +
         '<td class="' + (r.failed_requests > 0 ? "state-failed" : "") + '">' +
-          (r.failed_requests > 0 ? r.failed_requests : "") + "</td>" +
+          (r.failed_requests > 0
+            ? r.failed_requests +
+              ' <button type="button" class="btn ghost sm" data-rerun="' + esc(r.id) + '">rerun</button>'
+            : "") + "</td>" +
         "<td>" + esc(known.engine) + "</td>" +
         "<td>" + esc((r.models && r.models.length ? r.models : models).join(", ")) + "</td>" +
         "<td>" + esc((r.contexts || []).map(fmtCtx).join(", ")) + "</td>" +
@@ -316,6 +317,8 @@ async function loadResults() {
         "<td>" + esc(known.gpu) + "</td>" +
         "<td>" + esc(other.join(", ")) + "</td>";
       tr.addEventListener("click", () => showDetail(r.id, tr));
+      const rb = tr.querySelector("[data-rerun]");
+      if (rb) rb.addEventListener("click", (e) => { e.stopPropagation(); rerunRun(r.id, rb); });
       tb.appendChild(tr);
     }
   } catch (err) {
@@ -324,6 +327,24 @@ async function loadResults() {
 }
 
 $("#refresh").addEventListener("click", loadResults);
+
+// rerun the failed requests of a stored run; the merged report lands as a
+// new indexed run tagged "rerun HH:MM"
+async function rerunRun(id, btn) {
+  const msg = $("#results-msg");
+  msg.classList.remove("err", "ok");
+  btn.disabled = true;
+  try {
+    await api("runs/" + encodeURIComponent(id) + "/rerun", { method: "POST" });
+    msg.textContent = "Rerun of " + id + " started — it shows up as a new run when it finishes.";
+    msg.classList.add("ok");
+    pollStatus();
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.classList.add("err");
+    btn.disabled = false;
+  }
+}
 
 // ---------- run detail (report metrics) ----------
 function table(cols, rows) {
@@ -595,7 +616,14 @@ function cmpPoints(runs) {
     const engine = known.engine || "—";
     const when = dateOf(r);
     for (const m of rep.models_detail) {
-      const key = group === "run" ? `${when} · ${engine}` : group === "model" ? m.model : `${m.model} @ ${engine}`;
+      // "run" splits each run's datapoints per model (legend groups by run)
+      const key = group === "run" ? `${when}|${m.model}` : group === "model" ? m.model : `${m.model}|${engine}`;
+      let s = series.get(key);
+      if (!s) {
+        s = { label: group === "run" ? m.model : group === "model" ? m.model : `${m.model} @ ${engine}`,
+              model: m.model, run: group === "run" ? when : "", engine, pts: new Map() };
+        series.set(key, s);
+      }
       for (const c of m.contexts || []) {
         if (+c.context < ctxLo || +c.context > ctxHi) continue;
         for (const l of c.levels || []) {
@@ -604,37 +632,91 @@ function cmpPoints(runs) {
             const yv = b[metric];
             if (yv == null || Number.isNaN(+yv)) continue;
             const xv = xMode === "ctx" ? +c.context : +l.concurrency;
-            if (!series.has(key)) series.set(key, new Map());
-            const sm = series.get(key);
-            if (!sm.has(xv)) sm.set(xv, []);
-            sm.get(xv).push(+yv);
+            if (!s.pts.has(xv)) s.pts.set(xv, []);
+            s.pts.get(xv).push(+yv);
           }
         }
       }
     }
   }
-  return series;
+  return [...series.values()];
+}
+
+// 6 datapoint marker shapes, assigned per distinct engine (backend) value
+const CMP_SHAPES = ["circle", "square", "triangle", "diamond", "cross", "plus"];
+
+function mixWhite(hex, t) {
+  const n = parseInt(hex.slice(1), 16);
+  const c = [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+    .map((v) => Math.round(v + (255 - v) * t));
+  return `rgb(${c[0]},${c[1]},${c[2]})`;
+}
+
+function cmpMarker(shape, cx, cy, color, tip) {
+  const hit = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="8" fill="transparent" data-tip="${esc(tip)}"/>`;
+  let m;
+  switch (shape) {
+    case "square":
+      m = `<rect x="${(cx - 4).toFixed(1)}" y="${(cy - 4).toFixed(1)}" width="8" height="8" rx="1" fill="${color}"/>`;
+      break;
+    case "triangle":
+      m = `<polygon points="${cx.toFixed(1)},${(cy - 5).toFixed(1)} ${(cx - 4.5).toFixed(1)},${(cy + 3.5).toFixed(1)} ${(cx + 4.5).toFixed(1)},${(cy + 3.5).toFixed(1)}" fill="${color}"/>`;
+      break;
+    case "diamond":
+      m = `<polygon points="${cx.toFixed(1)},${(cy - 5).toFixed(1)} ${(cx + 5).toFixed(1)},${cy.toFixed(1)} ${cx.toFixed(1)},${(cy + 5).toFixed(1)} ${(cx - 5).toFixed(1)},${cy.toFixed(1)}" fill="${color}"/>`;
+      break;
+    case "cross":
+      m = `<path d="M${(cx - 4).toFixed(1)},${(cy - 4).toFixed(1)}L${(cx + 4).toFixed(1)},${(cy + 4).toFixed(1)}M${(cx + 4).toFixed(1)},${(cy - 4).toFixed(1)}L${(cx - 4).toFixed(1)},${(cy + 4).toFixed(1)}" stroke="${color}" stroke-width="2.5"/>`;
+      break;
+    case "plus":
+      m = `<path d="M${(cx - 4.5).toFixed(1)},${cy.toFixed(1)}H${(cx + 4.5).toFixed(1)}M${cx.toFixed(1)},${(cy - 4.5).toFixed(1)}V${(cy + 4.5).toFixed(1)}" stroke="${color}" stroke-width="2.5"/>`;
+      break;
+    default:
+      m = `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="4" fill="${color}"/>`;
+  }
+  return m + hit;
+}
+
+function cmpChip(color, label) {
+  const chip = document.createElement("span");
+  chip.className = "chip";
+  chip.innerHTML = `<span class="sw" style="background:${color}"></span>${esc(label)}`;
+  return chip;
 }
 
 function cmpDrawChart(series, xMode) {
   const host = $("#cmp-chart"), legend = $("#cmp-legend");
   host.innerHTML = ""; legend.innerHTML = "";
-  if (!series.size) {
+  if (!series.length) {
     host.innerHTML = '<p class="dim">No concurrency-grid data for the current selection. '
       + "Legacy context-suite runs carry no grid and cannot be charted here.</p>";
     return;
   }
-  const data = [...series.entries()].map(([key, sm], i) => ({
-    key, color: CMP_COLORS[i % CMP_COLORS.length],
-    pts: [...sm.entries()]
-      .map(([x, vs]) => ({ x, y: vs.reduce((a, b) => a + b, 0) / vs.length, n: vs.length }))
-      .sort((a, b) => a.x - b.x),
-  }));
+  const rangeOn = $("#cmp-range").checked;
+  // color: each model keeps one base color; each run a fixed shade of it
+  // (older runs lighter, newest at full strength)
+  const modelList = [...new Set(series.map((s) => s.model))];
+  const base = new Map(modelList.map((m, i) => [m, CMP_COLORS[i % CMP_COLORS.length]]));
+  const runList = [...new Set(series.map((s) => s.run).filter(Boolean))].sort();
+  // marker shape per distinct engine (backend) value
+  const engineList = [...new Set(series.map((s) => s.engine))].sort();
+  const data = series.map((s) => {
+    let t = 0;
+    if (s.run && runList.length > 1) t = 0.55 * (1 - runList.indexOf(s.run) / (runList.length - 1));
+    return { s, label: s.label, color: mixWhite(base.get(s.model), t),
+      shape: CMP_SHAPES[engineList.indexOf(s.engine) % CMP_SHAPES.length],
+      pts: [...s.pts.entries()].map(([x, vs]) => {
+        const sorted = [...vs].sort((a, b) => a - b);
+        const med = sorted.length % 2 ? sorted[(sorted.length - 1) / 2]
+          : (sorted[sorted.length / 2 - 1] + sorted[sorted.length / 2]) / 2;
+        return { x, mean: vs.reduce((a, b) => a + b, 0) / vs.length, lo: sorted[0], hi: sorted[sorted.length - 1], med, n: vs.length };
+      }).sort((a, b) => a.x - b.x) };
+  });
   const xs = [...new Set(data.flatMap((d) => d.pts.map((p) => p.x)))].sort((a, b) => a - b);
   const xAt = new Map(xs.map((v, i) => [v, i]));
   const W = 720, H = 330, L = 62, R = 14, T = 14, B = 42;
   const iw = W - L - R, ih = H - T - B;
-  const ymax = Math.max(...data.flatMap((d) => d.pts.map((p) => p.y)), 0);
+  const ymax = Math.max(...data.flatMap((d) => d.pts.map((p) => (rangeOn && p.n > 1 ? p.hi : p.mean))), 0);
   const y = (v) => T + ih - (v / (ymax || 1)) * ih;
   const x = (i) => L + (xs.length === 1 ? iw / 2 : (i / (xs.length - 1)) * iw);
   const lab = (v) => (xMode === "ctx" ? fmtCtx(v) : String(v));
@@ -651,18 +733,46 @@ function cmpDrawChart(series, xMode) {
   });
   svg.push(`<text x="${(L + iw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" class="tick">${xMode === "ctx" ? "context (tokens)" : "concurrency"}</text>`);
   for (const d of data) {
-    svg.push(`<polyline points="${d.pts.map((p) => `${x(xAt.get(p.x)).toFixed(1)},${y(p.y).toFixed(1)}`).join(" ")}" fill="none" stroke="${d.color}" stroke-width="2"/>`);
+    svg.push(`<polyline points="${d.pts.map((p) => `${x(xAt.get(p.x)).toFixed(1)},${y(p.mean).toFixed(1)}`).join(" ")}" fill="none" stroke="${d.color}" stroke-width="2"/>`);
     for (const p of d.pts) {
-      svg.push(`<circle cx="${x(xAt.get(p.x)).toFixed(1)}" cy="${y(p.y).toFixed(1)}" r="3" fill="${d.color}">` +
-        `<title>${esc(d.key)} — ${esc(lab(p.x))}: ${fmt(p.y, 2)} (mean of ${p.n} batch${p.n === 1 ? "" : "es"})</title></circle>`);
+      const cx = x(xAt.get(p.x));
+      const ranged = rangeOn && p.n > 1;
+      const tip = `${d.label} — ${lab(p.x)}: ${fmt(p.mean, 2)}` +
+        (p.n > 1 ? ` (median ${fmt(p.med, 2)}, range ${fmt(p.lo, 2)}–${fmt(p.hi, 2)} over ${p.n} batches)` : " (single batch)");
+      if (ranged) {
+        svg.push(`<line x1="${cx.toFixed(1)}" y1="${y(p.lo).toFixed(1)}" x2="${cx.toFixed(1)}" y2="${y(p.hi).toFixed(1)}" stroke="${d.color}" stroke-width="2.5" stroke-opacity=".55"/>`);
+      }
+      svg.push(cmpMarker(d.shape, cx, y(ranged ? p.med : p.mean), d.color, tip));
     }
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.innerHTML = `<span class="sw" style="background:${d.color}"></span>${esc(d.key)}`;
-    legend.appendChild(chip);
   }
   svg.push("</svg>");
   host.innerHTML = svg.join("");
+  // legend: when series come from several runs, group chips per run section
+  if (runList.length) {
+    for (const run of runList) {
+      const sec = document.createElement("span");
+      sec.className = "legend-sec";
+      sec.textContent = run;
+      legend.appendChild(sec);
+      for (const d of data.filter((dd) => dd.s.run === run)) legend.appendChild(cmpChip(d.color, d.label));
+    }
+  } else {
+    for (const d of data) legend.appendChild(cmpChip(d.color, d.label));
+  }
+  // instant hover tooltip on datapoints (the native <title> tooltip was slow)
+  const tipEl = document.createElement("div");
+  tipEl.className = "chart-tip";
+  tipEl.hidden = true;
+  host.appendChild(tipEl);
+  for (const el of host.querySelectorAll("[data-tip]")) {
+    el.addEventListener("mouseenter", () => { tipEl.textContent = el.dataset.tip; tipEl.hidden = false; });
+    el.addEventListener("mousemove", (e) => {
+      const r = host.getBoundingClientRect();
+      tipEl.style.left = Math.max(4, Math.min(e.clientX - r.left + 14, r.width - 250)) + "px";
+      tipEl.style.top = (e.clientY - r.top + 14) + "px";
+    });
+    el.addEventListener("mouseleave", () => { tipEl.hidden = true; });
+  }
 }
 
 function cmpRenderSummary(runs) {
@@ -720,7 +830,7 @@ function cmpRender() {
   cmpRenderCharts();
 }
 
-for (const id of ["#cmp-warmup", "#cmp-probe-f", "#cmp-metric", "#cmp-x", "#cmp-group"])
+for (const id of ["#cmp-warmup", "#cmp-probe-f", "#cmp-metric", "#cmp-x", "#cmp-group", "#cmp-range"])
   $(id).addEventListener("change", () => { syncMetricDefs(); cmpRender(); });
 $("#cmp-refresh").addEventListener("click", () => loadCompare());
 $("#cmp-all").addEventListener("click", () => {

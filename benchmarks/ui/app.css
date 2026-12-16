@@ -164,4 +164,5 @@ tbody tr.sel td { background: rgba(255, 122, 61, .06); }
 .cmp-chart .tick { fill: #E6EBF0; font: 400 11px/1 var(--font-mono); }
 .cmp-chart .dim { padding: 36px 0; text-align: center; }
 #cmp-legend .chip { display: inline-flex; align-items: center; gap: 7px; }
+#cmp-legend .legend-sec { flex-basis: 100%; margin: 6px 0 2px; font: 500 10.5px/1 var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--fg-3); }
 #cmp-legend .sw, #g3d-legend .sw { width: 10px; height: 10px; border-radius: 3px; flex: none; }
