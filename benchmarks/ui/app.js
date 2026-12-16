@@ -289,7 +289,10 @@ const dateOf = (r) => {
 async function loadResults() {
   const msg = $("#results-msg");
   try {
-    const runs = await api("runs");
+    // oldest first (the API returns newest first)
+    const runs = (await api("runs")).sort((a, b) =>
+      String(a.finished_at || a.started_at || a.id)
+        .localeCompare(String(b.finished_at || b.started_at || b.id)));
     const tb = $("#results-table tbody");
     tb.innerHTML = "";
     if (!runs.length) { msg.textContent = "No stored runs yet."; return; }
