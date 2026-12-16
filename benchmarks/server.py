@@ -444,6 +444,44 @@ class BenchService:
         threading.Thread(target=self._reap, args=(run, log), daemon=True).start()
         return run
 
+    def rerun(self, run_id: str) -> Run:
+        """Re-fire the failed requests of a stored parallel run (same log +
+        reap machinery as start(); the suite writes a new tagged report)."""
+        if self.active() is not None:
+            raise HTTPException(status_code=409, detail="a benchmark run is already in flight")
+        if not SUITE.exists():
+            raise HTTPException(status_code=500, detail=f"suite missing: {SUITE}")
+        entry = self.index.get(run_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"unknown run {run_id}")
+        rf = entry.get("report_file")
+        if not rf:
+            raise HTTPException(status_code=400, detail=f"run {run_id} has no report file")
+        path = RESULTS_DIR / rf
+        if not path.exists():
+            raise HTTPException(status_code=404, detail=f"report file missing: {rf}")
+        try:
+            report = json.loads(path.read_text())
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"unreadable report {rf}: {exc}")
+        if count_failed(report) == 0:
+            raise HTTPException(status_code=400, detail=f"run {run_id} has no failed requests to rerun")
+        run = Run(time.strftime("%Y%m%d-%H%M%S"), BenchRequest())
+        # carry the original run's tags (engine/hostname/model ...) plus a
+        # rerun marker so the Results table shows them like any other run
+        run.tags = list(entry.get("tags") or report.get("tags") or []) + [f"rerun {time.strftime('%H:%M')}"]
+        self.runs[run.id] = run
+        RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = RESULTS_DIR / f"{run.id}.log"
+        log = open(log_path, "w")
+        run._proc = subprocess.Popen(
+            [sys.executable, str(SUITE), "--rerun-of", str(path)],
+            env=dict(os.environ), cwd=str(REPO_ROOT),
+            stdout=log, stderr=subprocess.STDOUT)
+        run.state = "running"
+        threading.Thread(target=self._reap, args=(run, log), daemon=True).start()
+        return run
+
     def _reap(self, run: Run, log) -> None:
         proc = run._proc
         assert proc is not None
@@ -567,6 +605,12 @@ async def runs_get(run_id: str) -> dict:
             except Exception as exc:
                 raise HTTPException(status_code=500, detail=f"unreadable report {rf}: {exc}")
     return {"entry": entry, "report": report}
+
+
+@app.post("/runs/{run_id}/rerun", status_code=202)
+async def runs_rerun(run_id: str) -> dict:
+    svc._load_index()  # a run started host-side may not be in the index yet
+    return svc.rerun(run_id).to_dict()
 
 
 @app.post("/runs/select")

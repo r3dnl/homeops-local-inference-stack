@@ -75,6 +75,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from context_bench import (
     APP_ROOT,
@@ -443,6 +444,107 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
     return plan, contexts, combos, all_requests, thinking_off, probes
 
 
+def rerun_report(path: str, cfg) -> int:
+    """Re-fire the failed requests of a stored parallel report and merge the
+    results back in. Writes a NEW report file tagged 'rerun HH:MM' (the
+    original stays untouched) so the GUI index shows the fix as its own run.
+    """
+    src = (REPO_ROOT / path) if not os.path.isabs(path) else Path(path)
+    try:
+        report = json.loads(src.read_text())
+    except Exception as exc:
+        sys.exit(f"cannot read report {src}: {exc}")
+    reqs = report.get("requests") or []
+    failed = [r for r in reqs if r.get("error")]
+    if not failed:
+        sys.exit(f"{src.name}: no failed requests to rerun")
+
+    base_url = cfg("BENCH_BASE_URL", "http://localhost:8020")
+    basic = cfg("BENCH_BASIC_AUTH")
+    api_key = cfg("BENCH_API_KEY", "")
+    timeout_s = float(cfg("BENCH_TIMEOUT_S", "600"))
+    headers = {}
+    if basic:
+        import base64
+        user, _, pw = basic.partition(":")
+        headers["Authorization"] = "Basic " + base64.b64encode(
+            f"{user}:{pw}".encode()).decode()
+    elif api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    # one padder + thinking-flag attempt per model, like the main sweep
+    padders: dict = {}
+    thinking: dict = {}
+    for r in failed:
+        model = r["model"]
+        if model not in padders:
+            padders[model] = make_padder(cfg("BENCH_TOKENIZER") or detect_tokenizer(model))
+            thinking[model] = True
+        if r.get("error") and "HTTP 400" in str(r["error"]) and thinking[model]:
+            thinking[model] = False  # the engine rejected chat_template_kwargs
+        print(f"[rerun] {model} ctx={r['context']} c={r['level']} seed={r['seed']}: "
+              f"{r['error']}", flush=True)
+        started = time.perf_counter()
+        try:
+            m = time_one(base_url, headers, model, padders[model], r["context"],
+                         report.get("max_tokens") or DEFAULT_MAX_TOKENS, r["seed"],
+                         timeout_s, thinking[model])
+            m["error"] = ""
+        except Exception as exc:  # noqa: BLE001 - recorded, never raised
+            m = {"error": str(exc) or exc.__class__.__name__}
+        for k in ("prompt_tokens", "completion_tokens", "ttft_s", "prefill_tps",
+                  "decode_tps", "e2e_s", "e2e_tps"):
+            r[k] = m.get(k, 0)
+        r["start_abs"] = started
+        r["end_abs"] = time.perf_counter()
+        r["error"] = m.get("error", "")  # replaced on success, new reason on failure
+        r["rerun"] = True
+
+    # recompute the timed-batch summaries of every combo a rerun touched
+    warmup = report.get("warmup_per_combo") or 0
+    for md in report.get("models_detail") or []:
+        for c in md.get("contexts") or []:
+            for l in c.get("levels") or []:
+                for bi, s in enumerate(l.get("batches") or []):
+                    batch_reqs = [r for r in reqs
+                                  if r["model"] == md["model"] and r["context"] == c["context"]
+                                  and r["level"] == l["concurrency"]
+                                  and r.get("role") == "timed" and r.get("batch") == warmup + bi]
+                    if not any(r.get("rerun") for r in batch_reqs):
+                        continue
+                    # old-schema reports carry no start/end_abs; summarize needs
+                    # per-request durations for eff_concurrency — e2e_s is the
+                    # closest honest stand-in
+                    for r in batch_reqs:
+                        r.setdefault("start_abs", 0.0)
+                        r.setdefault("end_abs", r.get("e2e_s", 0.0))
+                    new = summarize(batch_reqs, s.get("wall_s") or 0.0)
+                    new["wall_s"] = s.get("wall_s")
+                    # reruns fire sequentially, long after the original batch
+                    # ran — wall-derived rates (t/s, req/s, eff. concurrency)
+                    # would mix rerun tokens with the failed batch's wall
+                    # time. Drop them; the per-request latency percentiles
+                    # and decode_tps_mean are real rerun measurements.
+                    n_rerun = sum(1 for r in batch_reqs if r.get("rerun"))
+                    if n_rerun:
+                        for k in ("output_tps", "total_tps", "req_s", "eff_concurrency"):
+                            new.pop(k, None)
+                        new["rerun"] = n_rerun
+                    l["batches"][bi] = new
+
+    n_still = sum(1 for r in reqs if r.get("error"))
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    report["tags"] = (report.get("tags") or []) + [f"rerun {time.strftime('%H:%M')}"]
+    report["rerun_of"] = src.name
+    out_dir = REPO_ROOT / "benchmarks" / "results"
+    out_dir.mkdir(exist_ok=True)
+    (out_dir / f"{stamp}_parallel.json").write_text(json.dumps(report, indent=2) + "\n")
+    n_fixed = sum(1 for r in failed if not r.get("error"))
+    print(f"\nreran {len(failed)} request(s): {n_fixed} fixed, {n_still} still failing")
+    print(f"results: {out_dir / (stamp + '_parallel.json')}")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--model", default=None,
@@ -451,6 +553,10 @@ def main():
     ap.add_argument("--quick", action="store_true",
                     help="levels 1 and 8, 512-token context, 1 warm-up + "
                          "1 timed batch (sanity check)")
+    ap.add_argument("--rerun-of", metavar="REPORT.json", default=None,
+                    help="re-fire only the failed requests of a stored report "
+                         "and write the merged result as a new report tagged "
+                         "'rerun HH:MM'")
     args = ap.parse_args()
 
     env_file = load_env_file(APP_ROOT / ".env")
@@ -458,6 +564,9 @@ def main():
     def cfg(key: str, default: str | None = None) -> str | None:
         """Process env wins; then benchmarks/.env; then the default."""
         return os.environ.get(key) or env_file.get(key) or default
+
+    if args.rerun_of:
+        return rerun_report(args.rerun_of, cfg)
 
     base_url = cfg("BENCH_BASE_URL", "http://localhost:8020")
     basic = cfg("BENCH_BASIC_AUTH")
