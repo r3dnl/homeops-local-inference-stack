@@ -192,8 +192,9 @@ engine chips, model multi-select) injected as run tags, and a
 projected-workload counter that warns above `BENCH_WORKLOAD_WATERMARK`
 (Start stays possible). The Results tab lists past runs with tag-parsed
 columns; clicking a row expands the per-model metric tables. The Compare
-tab multi-selects stored runs (filterable on warm-up and cache-probe)
-and charts any metric over concurrency or context size, grouped by
+tab shows stored runs as a selection table (rerun groups merged into one
+"combined" row, filterable by date range and model, plus warm-up and
+cache-probe) and charts any metric over concurrency or context size, grouped by
 model × engine, run, or model — plus a "what was measured" summary and
 the cold-vs-warm TTFT probe table for the selected runs.
 

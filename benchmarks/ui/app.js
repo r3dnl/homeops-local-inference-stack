@@ -611,6 +611,7 @@ let cmpData = null;           // {index: run[], details: Map<id, report|null>}
 let cmpSliders = null;        // {conc, ctx|null}
 let cmpCtxValues = [];        // sorted observed contexts
 let cmpSelected = new Set();  // selected run ids
+const cmpFilter = { from: "", to: "", models: new Set() }; // date range + model multi-select
 
 $("#cmp-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
 
@@ -685,27 +686,115 @@ function cmpRunPasses(r) {
   return true;
 }
 
-function cmpRenderRunList() {
-  const host = $("#cmp-runs");
-  host.innerHTML = "";
+// date + model filters narrow the run selection list (empty model set = all)
+function cmpRunMatches(r) {
+  const d = (r.finished_at || r.started_at || "").slice(0, 10);
+  if (cmpFilter.from && (!d || d < cmpFilter.from)) return false;
+  if (cmpFilter.to && (!d || d > cmpFilter.to)) return false;
+  if (cmpFilter.models.size) {
+    const { models } = splitTags(r.tags);
+    const ms = r.models && r.models.length ? r.models : models;
+    if (!ms.some((m) => cmpFilter.models.has(m))) return false;
+  }
+  return true;
+}
+
+// rerun groups: root run + all transitive descendants, newest member first
+// (same nesting the results tab shows, flattened to one selectable row)
+function cmpGroups() {
+  const byId = new Map(cmpData.index.map((r) => [r.id, r]));
+  const parentOf = (r) =>
+    (r.rerun_of && byId.has(r.rerun_of) && r.rerun_of !== r.id ? r.rerun_of : null);
+  const kids = new Map();
   for (const r of cmpData.index) {
-    const pass = cmpRunPasses(r);
+    const p = parentOf(r);
+    if (p) { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(r); }
+  }
+  const groups = [], done = new Set();
+  for (const root of cmpData.index) {
+    if (parentOf(root) || done.has(root.id)) continue;
+    const members = [], stack = [root];
+    while (stack.length) {
+      const r = stack.pop();
+      if (done.has(r.id)) continue;
+      done.add(r.id);
+      members.push(r);
+      for (const k of kids.get(r.id) || []) stack.push(k);
+    }
+    members.sort((a, b) => (b.finished_ts || 0) - (a.finished_ts || 0));
+    groups.push({ root, members });
+  }
+  // safety net: runs left over (e.g. a rerun_of cycle) still get a row
+  for (const r of cmpData.index) if (!done.has(r.id)) groups.push({ root: r, members: [r] });
+  return groups;
+}
+
+const runModels = (r) => {
+  const { models } = splitTags(r.tags);
+  return r.models && r.models.length ? r.models : models;
+};
+
+let cmpModelKey = "";
+function cmpRenderModelFilter() {
+  const host = $("#cmp-model-f");
+  const models = [...new Set(cmpData.index.flatMap(runModels))].sort();
+  const key = models.join(",");
+  if (key === cmpModelKey) return; // don't rebuild chips on every toggle
+  cmpModelKey = key;
+  host.hidden = models.length < 2;
+  host.innerHTML = "";
+  for (const m of models) {
     const l = document.createElement("label");
-    l.className = "check" + (pass ? "" : " dim");
+    l.className = "check";
     const i = document.createElement("input");
-    i.type = "checkbox"; i.value = r.id; i.checked = cmpSelected.has(r.id);
+    i.type = "checkbox"; i.value = m; i.checked = cmpFilter.models.has(m);
     i.addEventListener("change", () => {
-      if (i.checked) cmpSelected.add(r.id); else cmpSelected.delete(r.id);
+      if (i.checked) cmpFilter.models.add(m); else cmpFilter.models.delete(m);
       cmpRender();
     });
-    const { known, models } = splitTags(r.tags);
-    const st = stateOf(r);
-    l.append(i, document.createTextNode(
-      `${dateOf(r)} · ${known.engine || "—"} · ${(r.models && r.models.length ? r.models : models).join(", ") || "—"}`));
-    l.title = st.label + (pass ? "" : " (filtered out)");
+    l.append(i, document.createTextNode(m));
     host.appendChild(l);
   }
-  if (!cmpData.index.length) host.innerHTML = '<span class="dim">No stored runs yet.</span>';
+}
+
+function cmpRenderRunList() {
+  const tb = $("#cmp-runs-table tbody");
+  tb.innerHTML = "";
+  const groups = cmpGroups().filter((g) => g.members.some(cmpRunMatches));
+  if (!groups.length) {
+    tb.innerHTML = '<tr><td colspan="8" class="dim">' +
+      (cmpData.index.length ? "No runs match the filters." : "No stored runs yet.") + "</td></tr>";
+    return;
+  }
+  for (const g of groups) {
+    const newest = g.members[0];
+    const { known } = splitTags(newest.tags);
+    const st = stateOf(newest);
+    const rowPass = g.members.some((r) => cmpRunPasses(r) && cmpRunMatches(r));
+    const selCount = g.members.filter((r) => cmpSelected.has(r.id)).length;
+    const tr = document.createElement("tr");
+    if (!rowPass) tr.classList.add("dim-row");
+    tr.title = st.label + (rowPass ? "" : " (filtered out)");
+    tr.innerHTML =
+      '<td class="cmp-pick"><input type="checkbox" aria-label="select ' + esc(dateOf(newest)) + '"></td>' +
+      "<td>" + esc(dateOf(newest)) +
+        (g.members.length > 1 ? ' <span class="u">combined ×' + g.members.length + "</span>" : "") + "</td>" +
+      '<td class="' + st.cls + '">' + esc(st.label) + "</td>" +
+      "<td>" + esc(known.engine || "—") + "</td>" +
+      "<td>" + esc([...new Set(g.members.flatMap(runModels))].join(", ") || "—") + "</td>" +
+      "<td>" + esc([...new Set(g.members.flatMap((r) => r.contexts || []))].map(fmtCtx).join(", ") || "—") + "</td>" +
+      "<td>" + esc([...new Set(g.members.flatMap((r) => r.levels || []))].join(", ") || "—") + "</td>" +
+      "<td>" + esc(newest.warmup == null ? "—" : newest.warmup ? "on" : "off") + "</td>";
+    const cb = tr.querySelector("input");
+    cb.checked = selCount === g.members.length;
+    cb.indeterminate = selCount > 0 && selCount < g.members.length;
+    cb.addEventListener("change", () => {
+      for (const m of g.members) { if (cb.checked) cmpSelected.add(m.id); else cmpSelected.delete(m.id); }
+      cmpRender();
+    });
+    tr.addEventListener("click", (e) => { if (e.target !== cb) cb.click(); });
+    tb.appendChild(tr);
+  }
 }
 
 function cmpBuildSliders() {
@@ -971,7 +1060,7 @@ function cmpRenderProbe(runs) {
 
 function cmpRenderCharts() {
   if (!cmpData) return;
-  const runs = cmpData.index.filter((r) => cmpSelected.has(r.id) && cmpRunPasses(r));
+  const runs = cmpData.index.filter((r) => cmpSelected.has(r.id) && cmpRunPasses(r) && cmpRunMatches(r));
   cmpDrawChart(cmpPoints(runs), $("#cmp-x").value);
   cmpRenderSummary(runs);
   cmpRenderProbe(runs);
@@ -979,15 +1068,23 @@ function cmpRenderCharts() {
 
 function cmpRender() {
   if (!cmpData) return;
+  cmpRenderModelFilter();
   cmpRenderRunList();
   cmpRenderCharts();
 }
 
 for (const id of ["#cmp-warmup", "#cmp-probe-f", "#cmp-metric", "#cmp-x", "#cmp-group", "#cmp-range"])
   $(id).addEventListener("change", () => { syncMetricDefs(); cmpRender(); });
+for (const id of ["#cmp-date-from", "#cmp-date-to"])
+  $(id).addEventListener("change", () => {
+    cmpFilter.from = $("#cmp-date-from").value;
+    cmpFilter.to = $("#cmp-date-to").value;
+    cmpRender();
+  });
 $("#cmp-refresh").addEventListener("click", () => loadCompare());
 $("#cmp-all").addEventListener("click", () => {
-  for (const r of cmpData.index) cmpSelected.add(r.id);
+  for (const g of cmpGroups())
+    if (g.members.some(cmpRunMatches)) for (const m of g.members) cmpSelected.add(m.id);
   cmpRender();
 });
 $("#cmp-none").addEventListener("click", () => { cmpSelected.clear(); cmpRender(); });

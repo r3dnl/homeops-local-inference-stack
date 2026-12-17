@@ -145,8 +145,18 @@ tbody tr.sel td { background: rgba(255, 122, 61, .06); }
 @media (max-width: 980px) { .cmp-grid { grid-template-columns: 1fr; } }
 .cmp-side { display: flex; flex-direction: column; gap: 16px; }
 .cmp-main { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-.cmp-runs { flex-direction: column; align-items: stretch; gap: 6px; max-height: 240px; overflow: auto; }
-.cmp-runs label.check { text-transform: none; letter-spacing: 0; }
+.cmp-filters { flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.cmp-filters label { display: flex; align-items: baseline; gap: 8px;
+  font: 500 11px/1.4 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-2); }
+.cmp-filters input[type="date"] { background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+  padding: 5px 8px; font: 400 12.5px/1.4 var(--font-mono); color: var(--fg); color-scheme: dark; }
+.cmp-filters input[type="date"]:focus { outline: none; border-color: var(--accent-line); }
+.cmp-model-f { flex-wrap: wrap; gap: 6px 14px; }
+.cmp-runs-table { max-height: 320px; }
+.cmp-runs-table td.cmp-pick { width: 34px; padding-right: 0; }
+.cmp-runs-table td.cmp-pick input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+.cmp-runs-table tbody tr.dim-row td { opacity: .45; }
+.cmp-runs-table tbody tr.dim-row:hover td { opacity: .7; }
 .cmp-toolbar { flex-wrap: wrap; gap: 10px 18px; }
 .metric-def { margin: 0 0 10px; min-height: 15px; }
 .cmp-chart { position: relative; }

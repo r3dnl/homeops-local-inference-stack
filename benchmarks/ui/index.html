@@ -108,12 +108,6 @@
       <section class="pane" id="p-compare" role="tabpanel" hidden>
         <div class="cmp-grid">
           <div class="fieldset cmp-side">
-            <div class="fs-title">Runs <span class="u">multi-select</span></div>
-            <div class="row">
-              <button type="button" class="btn ghost sm" id="cmp-all">All</button>
-              <button type="button" class="btn ghost sm" id="cmp-none">None</button>
-            </div>
-            <div class="checks cmp-runs" id="cmp-runs"></div>
             <div class="fs-title">Load ranges</div>
             <div class="field">
               <label for="cmp-conc">Concurrency <span class="val" id="cmp-conc-val"></span></label>
@@ -141,6 +135,21 @@
             </div>
           </div>
           <div class="cmp-main">
+            <div class="fieldset">
+              <div class="fs-title">Runs <span class="u">multi-select · reruns combined into one row</span></div>
+              <div class="row cmp-filters">
+                <label>From <input type="date" id="cmp-date-from"></label>
+                <label>To <input type="date" id="cmp-date-to"></label>
+                <span class="grow"></span>
+                <button type="button" class="btn ghost sm" id="cmp-all">All</button>
+                <button type="button" class="btn ghost sm" id="cmp-none">None</button>
+              </div>
+              <div class="checks cmp-model-f" id="cmp-model-f" hidden></div>
+              <div class="tablewrap cmp-runs-table"><table id="cmp-runs-table">
+                <thead><tr><th aria-label="select"></th><th>Date</th><th>State</th><th>Engine</th><th>Model(s)</th><th>Context(s)</th><th>Conc-lvls</th><th>Warm-up</th></tr></thead>
+                <tbody></tbody>
+              </table></div>
+            </div>
             <div class="row cmp-toolbar">
               <label>Metric <select id="cmp-metric"></select></label>
               <label>X axis
