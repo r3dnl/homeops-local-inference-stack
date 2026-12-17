@@ -56,6 +56,10 @@ CLI flags:
   --model NAME[,NAME]  explicit model(s); same as BENCH_MODEL
   --quick   levels 1 and 8, 512-token context, 1 warm-up + 1 timed batch
             each (fast sanity check on an idle stack)
+  --fix-of REPORT.json  complete a stored report: re-fire its invalid
+            records in place, fire fresh batches for the planned slots that
+            were never measured, write the merged result as a new report
+            tagged 'fix HH:MM' (see fix_report)
 
 Per batch the suite records wall time, request rate, aggregate output and
 total token throughput, TTFT/E2E percentiles, mean per-request decode speed,
@@ -67,6 +71,7 @@ table is printed at the end.
 """
 
 import argparse
+import copy
 import importlib.util
 import json
 import os
@@ -187,6 +192,12 @@ def time_one(base_url, headers, model, padder, context, max_tokens, seed,
 
     if last_data is None:
         raise RuntimeError("no SSE data received")
+    if not content_ts and not usage:
+        # The engine answered 200 but streamed nothing measurable (e.g. the
+        # model never finished loading). That is a failed request, not a
+        # zero-token "success" — raise so the batch counts it as failed.
+        raise RuntimeError("empty SSE stream (no content, no usage): "
+                           + json.dumps(last_data)[:200])
     if usage:
         prompt_tokens = usage.get("prompt_tokens", 0)
         completion_tokens = usage.get("completion_tokens", 0)
@@ -444,20 +455,166 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
     return plan, contexts, combos, all_requests, thinking_off, probes
 
 
-def rerun_report(path: str, cfg) -> int:
-    """Re-fire the failed requests of a stored parallel report and merge the
-    results back in. Writes a NEW report file tagged 'rerun HH:MM' (the
-    original stays untouched) so the GUI index shows the fix as its own run.
+def is_invalid_record(r: dict) -> bool:
+    """True for records a rerun must re-fire: explicit errors, plus legacy
+    garbage — zero-token "successes" written before empty SSE streams were
+    treated as errors (no completion tokens, no TTFT, no usage event so
+    prompt_tokens stayed -1)."""
+    if r.get("error"):
+        return True
+    return (r.get("prompt_tokens", -1) == -1
+            and not r.get("completion_tokens") and not r.get("ttft_s"))
+
+
+def batch_measured(b: dict | None) -> bool:
+    """A timed-batch summary counts as measured when it fired requests, not
+    all of them failed, and it carries real metrics (the GUI's batchMeasured
+    in ui/app.js mirrors this — keep in sync). Zero-token garbage batches
+    (fired but no metrics at all) and all-failed batches do not."""
+    return bool(b) and b.get("requests", 0) > 0 and b.get("failed", 0) < b["requests"] \
+        and bool(b.get("output_tps") or b.get("ttft_p50_s") or b.get("e2e_p50_s")
+                 or b.get("decode_tps_mean"))
+
+
+def planned_slots(report: dict) -> list:
+    """Every (model, context, level, batch_index) timed slot the report
+    skeleton plans. The skeleton already encodes the pool-cap and
+    max_model_len rules — combinations a model does not support are simply
+    not in models_detail, so they are never planned here."""
+    runs = report.get("runs_per_combo") or 0
+    out = []
+    for md in report.get("models_detail") or []:
+        for c in md.get("contexts") or []:
+            for l in c.get("levels") or []:
+                out += [(md["model"], c["context"], l["concurrency"], bi)
+                        for bi in range(runs)]
+    return out
+
+
+def measured_slots(report: dict) -> set:
+    """Slot keys of every batch summary this report actually measured."""
+    out = set()
+    for md in report.get("models_detail") or []:
+        for c in md.get("contexts") or []:
+            for l in c.get("levels") or []:
+                for bi, s in enumerate(l.get("batches") or []):
+                    if batch_measured(s):
+                        out.add((md["model"], c["context"], l["concurrency"], bi))
+    return out
+
+
+def fix_slots(report: dict) -> list:
+    """Planned timed slots that were never fired: batch indices the skeleton
+    plans (runs_per_combo) but the combo's batches list does not reach yet —
+    the run stopped before them (engine down, all-failed break). Slots whose
+    batch exists but is unmeasured (garbage or all-failed) are repaired
+    record-wise by fix_report instead. Order follows the skeleton: model,
+    context, level, batch index."""
+    runs = report.get("runs_per_combo") or 0
+    out = []
+    for md in report.get("models_detail") or []:
+        for c in md.get("contexts") or []:
+            for l in c.get("levels") or []:
+                have = len(l.get("batches") or [])
+                out += [(md["model"], c["context"], l["concurrency"], bi)
+                        for bi in range(have, runs)]
+    return out
+
+
+def record_identity(r: dict) -> tuple:
+    """Stable identity of a record across reruns/fixes — server.py's
+    record_key mirrors this (keep in sync)."""
+    return (r.get("model"), r.get("context"), r.get("level"),
+            r.get("batch"), r.get("role"), r.get("seed"))
+
+
+def lineage_reports(stem: str, fallback: dict | None = None) -> list:
+    """The source report plus every transitive rerun/fix descendant of it,
+    oldest first. Reports point at their source via "rerun_of"; a report
+    whose source is gone stands alone. `fallback` supplies the source report
+    when it does not live under benchmarks/results/ (matched by stem)."""
+    results_dir = REPO_ROOT / "benchmarks" / "results"
+    reports: dict = {}
+    for f in results_dir.glob("*_parallel.json"):
+        try:
+            reports[f.stem] = json.loads(f.read_text())
+        except Exception:
+            continue
+    if fallback is not None and stem not in reports:
+        reports[stem] = fallback
+    children: dict = {}
+    for s, rep in reports.items():
+        parent = rep.get("rerun_of")
+        if parent:
+            children.setdefault(Path(parent).stem, []).append(s)
+    out, seen, stack = [], {stem}, [stem]
+    while stack:
+        s = stack.pop()
+        if s in reports:
+            out.append((s, reports[s]))
+        for c in children.get(s, ()):
+            if c not in seen:
+                seen.add(c)
+                stack.append(c)
+    out.sort(key=lambda x: x[0])  # ISO stems sort chronologically
+    return out
+
+
+def fix_report(path: str, cfg) -> int:
+    """Complete a stored parallel report so its grid stops having holes.
+
+    Two kinds of work, per planned (context, level) slot of every model in
+    the report skeleton:
+
+      * invalid records of batches that were fired but never measured
+        (all-failed or zero-token garbage): re-fired IN PLACE with the same
+        seeds, so the GUI lineage (record_key/compute_open) counts the
+        repair; the sequential re-fire carries no valid batch wall, so the
+        wall-derived rates drop and the latency percentiles stay.
+      * slots that were never fired at all (batch index beyond the summary
+        list): a fresh batch of `level` concurrent requests is fired with
+        new seeds and the real wall-clock metrics are kept.
+
+    The base is the lineage member with the fewest invalid records (newest
+    wins ties) — records a newer member already repaired are not re-fired.
+    Writes a NEW report tagged 'fix HH:MM' (the source stays untouched) so
+    the GUI index shows it as a child run of the source.
     """
     src = (REPO_ROOT / path) if not os.path.isabs(path) else Path(path)
     try:
         report = json.loads(src.read_text())
     except Exception as exc:
         sys.exit(f"cannot read report {src}: {exc}")
-    reqs = report.get("requests") or []
-    failed = [r for r in reqs if r.get("error")]
-    if not failed:
-        sys.exit(f"{src.name}: no failed requests to rerun")
+    if not isinstance(report.get("models_detail"), list):
+        sys.exit(f"{src.name}: not a parallel-suite report — nothing to fix")
+
+    # --- work lists --------------------------------------------------------
+    lineage = lineage_reports(src.stem, report)
+    measured: set = set()
+    for _stem, rep in lineage:
+        measured |= measured_slots(rep)
+
+    def n_invalid(rep: dict) -> int:
+        return sum(1 for r in rep.get("requests") or [] if is_invalid_record(r))
+
+    base_stem, base = max(lineage, key=lambda sr: (-n_invalid(sr[1]), sr[0]))
+    # only slots no lineage member ever measured — a fix descendant may have
+    # fired batches beyond the base's skeleton already
+    fire = [slot for slot in fix_slots(base) if slot not in measured]
+    invalid = [r for r in base.get("requests") or [] if is_invalid_record(r)]
+    repaired_elsewhere = set()
+    for s2, rep2 in lineage:
+        if s2 == base_stem:
+            continue
+        for r in rep2.get("requests") or []:
+            if not is_invalid_record(r):
+                repaired_elsewhere.add(record_identity(r))
+    todo = [r for r in invalid if record_identity(r) not in repaired_elsewhere]
+    if not todo and not fire:
+        sys.exit(f"{src.name}: nothing to fix — no open failures "
+                 f"and no missing datapoints")
+    print(f"fix {src.name} (base {base_stem}): {len(todo)} invalid record(s) "
+          f"to re-fire in place, {len(fire)} missing batch slot(s) to fire")
 
     base_url = cfg("BENCH_BASE_URL", "http://localhost:8020")
     basic = cfg("BENCH_BASIC_AUTH")
@@ -471,76 +628,149 @@ def rerun_report(path: str, cfg) -> int:
             f"{user}:{pw}".encode()).decode()
     elif api_key:
         headers["Authorization"] = f"Bearer {api_key}"
+    max_tokens = base.get("max_tokens") or DEFAULT_MAX_TOKENS
+    warmup = base.get("warmup_per_combo") or 0
+
+    out = copy.deepcopy(base)
+    todo_keys = {record_identity(r) for r in todo}
+    # superseded garbage (invalid here, valid in a newer lineage member)
+    # stays out of the fix report — the merged GUI view shows the repair
+    out["requests"] = [r for r in base.get("requests") or []
+                       if not is_invalid_record(r)
+                       or record_identity(r) in todo_keys]
+    reqs = out["requests"]
 
     # one padder + thinking-flag attempt per model, like the main sweep
     padders: dict = {}
     thinking: dict = {}
-    for r in failed:
-        model = r["model"]
+
+    def padder_for(model: str):
         if model not in padders:
             padders[model] = make_padder(cfg("BENCH_TOKENIZER") or detect_tokenizer(model))
             thinking[model] = True
+        return padders[model]
+
+    # --- 1. re-fire the open invalid records in place (same seeds) ---------
+    n_ok = 0
+    for r in todo:
+        model = r["model"]
+        padder = padder_for(model)
         if r.get("error") and "HTTP 400" in str(r["error"]) and thinking[model]:
-            thinking[model] = False  # the engine rejected chat_template_kwargs
-        print(f"[rerun] {model} ctx={r['context']} c={r['level']} seed={r['seed']}: "
-              f"{r['error']}", flush=True)
+            thinking[model] = False
+        print(f"[fix] {model} ctx={r['context']} c={r['level']} seed={r['seed']}: "
+              f"re-firing ({r['error'] or 'empty SSE stream — nothing measured'})",
+              flush=True)
         started = time.perf_counter()
         try:
-            m = time_one(base_url, headers, model, padders[model], r["context"],
-                         report.get("max_tokens") or DEFAULT_MAX_TOKENS, r["seed"],
-                         timeout_s, thinking[model])
+            m = time_one(base_url, headers, model, padder, r["context"],
+                         max_tokens, r["seed"], timeout_s, thinking[model])
             m["error"] = ""
-        except Exception as exc:  # noqa: BLE001 - recorded, never raised
+        except Exception as exc:  # noqa: BLE001 - per-request, recorded not raised
             m = {"error": str(exc) or exc.__class__.__name__}
         for k in ("prompt_tokens", "completion_tokens", "ttft_s", "prefill_tps",
                   "decode_tps", "e2e_s", "e2e_tps"):
             r[k] = m.get(k, 0)
         r["start_abs"] = started
         r["end_abs"] = time.perf_counter()
-        r["error"] = m.get("error", "")  # replaced on success, new reason on failure
-        r["rerun"] = True
+        r["error"] = m.get("error", "")
+        r["fix"] = True
+        n_ok += not r["error"]
 
-    # recompute the timed-batch summaries of every combo a rerun touched
-    warmup = report.get("warmup_per_combo") or 0
-    for md in report.get("models_detail") or []:
+    # --- recompute the timed-batch summaries of every combo an in-place
+    # repair touched (sequential re-fires carry no valid batch wall) --------
+    repaired_combos = {(r.get("model"), r.get("context"), r.get("level"),
+                        r.get("batch") - warmup)
+                       for r in todo
+                       if r.get("role") == "timed" and isinstance(r.get("batch"), int)}
+    for md in out.get("models_detail") or []:
         for c in md.get("contexts") or []:
             for l in c.get("levels") or []:
                 for bi, s in enumerate(l.get("batches") or []):
-                    batch_reqs = [r for r in reqs
-                                  if r["model"] == md["model"] and r["context"] == c["context"]
-                                  and r["level"] == l["concurrency"]
-                                  and r.get("role") == "timed" and r.get("batch") == warmup + bi]
-                    if not any(r.get("rerun") for r in batch_reqs):
+                    if (md["model"], c["context"], l["concurrency"], bi) not in repaired_combos:
                         continue
-                    # old-schema reports carry no start/end_abs; summarize needs
-                    # per-request durations for eff_concurrency — e2e_s is the
-                    # closest honest stand-in
+                    batch_reqs = [r for r in reqs
+                                  if r["model"] == md["model"]
+                                  and r["context"] == c["context"]
+                                  and r["level"] == l["concurrency"]
+                                  and r.get("role") == "timed"
+                                  and r.get("batch") == warmup + bi]
                     for r in batch_reqs:
                         r.setdefault("start_abs", 0.0)
                         r.setdefault("end_abs", r.get("e2e_s", 0.0))
                     new = summarize(batch_reqs, s.get("wall_s") or 0.0)
                     new["wall_s"] = s.get("wall_s")
-                    # reruns fire sequentially, long after the original batch
-                    # ran — wall-derived rates (t/s, req/s, eff. concurrency)
-                    # would mix rerun tokens with the failed batch's wall
-                    # time. Drop them; the per-request latency percentiles
-                    # and decode_tps_mean are real rerun measurements.
-                    n_rerun = sum(1 for r in batch_reqs if r.get("rerun"))
-                    if n_rerun:
+                    n_fix = sum(1 for r in batch_reqs if r.get("fix"))
+                    if n_fix:
                         for k in ("output_tps", "total_tps", "req_s", "eff_concurrency"):
                             new.pop(k, None)
-                        new["rerun"] = n_rerun
+                        new["fix"] = n_fix
                     l["batches"][bi] = new
 
-    n_still = sum(1 for r in reqs if r.get("error"))
-    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-    report["tags"] = (report.get("tags") or []) + [f"rerun {time.strftime('%H:%M')}"]
-    report["rerun_of"] = src.name
+    # --- 2. fire fresh concurrent batches for the never-fired slots --------
+    # the 500M+ seed base never collides with the source run's seed range
+    # (time%100K + mi*1M + ci*10M + li*100K + b*1000 + i + 5000); the 100K
+    # per-slot gap keeps the 400-retry shift (5000) clear of the next slot
+    fix_seed_base = 500_000_000 + int(time.time()) % 100_000
+    dead_models = set()
+    n_fired = n_fired_reqs = 0
+    for si, (model, ctx, lvl, bi) in enumerate(fire):
+        if model in dead_models:
+            continue
+        padder_for(model)
+        b = warmup + bi
+        batch_seed = fix_seed_base + si * 100_000
+        print(f"[fix] {model} ctx={ctx} c={lvl} run {bi + 1}: "
+              f"firing {lvl} concurrent request(s) ...", flush=True)
+        try:
+            results, wall, thinking[model] = fire_batch(
+                base_url, headers, model, padders[model], ctx, max_tokens,
+                batch_seed, timeout_s, thinking[model], lvl)
+        except RuntimeError as exc:
+            # fire_batch only raises on HTTP 404 (unknown model)
+            print(f"[fix] HTTP 404 from {base_url} — model gone or name "
+                  f"wrong, skipping its remaining slots. Detail: {exc}",
+                  flush=True)
+            dead_models.add(model)
+            continue
+        for r in results:
+            r["model"] = model
+            r["level"] = lvl
+            r["context"] = ctx
+            r["batch"] = b
+            r["role"] = "timed"
+            r["fix"] = True
+        reqs.extend(results)
+        s = summarize(results, wall)
+        s["fix"] = True
+        level_rec = next(l for md in out.get("models_detail") or []
+                         if md["model"] == model
+                         for c in md.get("contexts") or [] if c["context"] == ctx
+                         for l in c.get("levels") or [] if l["concurrency"] == lvl)
+        batches = level_rec.setdefault("batches", [])
+        while len(batches) <= bi:
+            batches.append({"requests": 0, "failed": 0})
+        batches[bi] = s
+        n_fired += 1
+        n_fired_reqs += len(results)
+        n_fail = sum(1 for r in results if r["error"])
+        if n_fail == len(results):
+            print(f"[fix] all {lvl} requests failed — {results[0]['error']} "
+                  f"(stopping this model's remaining slots)", flush=True)
+            dead_models.add(model)
+
+    # --- write the new report ----------------------------------------------
+    out["generated_at"] = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    out["tags"] = list(out.get("tags") or []) + [f"fix {time.strftime('%H:%M')}"]
+    out["fix_stats"] = {"repaired_records": len(todo), "repaired_ok": n_ok,
+                        "fired_slots": n_fired, "fired_requests": n_fired_reqs}
+    out["rerun_of"] = base_stem + ".json"
     out_dir = REPO_ROOT / "benchmarks" / "results"
     out_dir.mkdir(exist_ok=True)
-    (out_dir / f"{stamp}_parallel.json").write_text(json.dumps(report, indent=2) + "\n")
-    n_fixed = sum(1 for r in failed if not r.get("error"))
-    print(f"\nreran {len(failed)} request(s): {n_fixed} fixed, {n_still} still failing")
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
+    (out_dir / f"{stamp}_parallel.json").write_text(json.dumps(out, indent=2) + "\n")
+    print(f"\nfix {base_stem}: re-fired {len(todo)} record(s) ({n_ok} ok now), "
+          f"fired {n_fired} missing batch slot(s) ({n_fired_reqs} request(s)); "
+          f"source report untouched")
     print(f"results: {out_dir / (stamp + '_parallel.json')}")
     return 0
 
@@ -553,10 +783,11 @@ def main():
     ap.add_argument("--quick", action="store_true",
                     help="levels 1 and 8, 512-token context, 1 warm-up + "
                          "1 timed batch (sanity check)")
-    ap.add_argument("--rerun-of", metavar="REPORT.json", default=None,
-                    help="re-fire only the failed requests of a stored report "
-                         "and write the merged result as a new report tagged "
-                         "'rerun HH:MM'")
+    ap.add_argument("--fix-of", metavar="REPORT.json", default=None,
+                    help="complete a stored report: re-fire its invalid "
+                         "records in place and fire fresh batches for the "
+                         "planned slots that were never measured; write the "
+                         "merged result as a new report tagged 'fix HH:MM'")
     args = ap.parse_args()
 
     env_file = load_env_file(APP_ROOT / ".env")
@@ -565,8 +796,8 @@ def main():
         """Process env wins; then benchmarks/.env; then the default."""
         return os.environ.get(key) or env_file.get(key) or default
 
-    if args.rerun_of:
-        return rerun_report(args.rerun_of, cfg)
+    if args.fix_of:
+        return fix_report(args.fix_of, cfg)
 
     base_url = cfg("BENCH_BASE_URL", "http://localhost:8020")
     basic = cfg("BENCH_BASIC_AUTH")

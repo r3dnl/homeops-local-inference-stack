@@ -13,6 +13,13 @@ const esc = (s) => String(s == null || s === "" ? "—" : s)
   .replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const fmt = (v, d = 1) => (v == null || Number.isNaN(+v) ? "-" : (+v).toFixed(d));
 const fmtCtx = (n) => (n >= 1048576 ? n / 1048576 + "M" : n >= 1024 ? n / 1024 + "K" : String(n));
+// A batch that measured nothing: the engine returned empty SSE streams and
+// the old suite recorded them as zero-value "successes" (failed stays 0,
+// every metric cell 0/absent). Flag as invalid instead of rendering 0.0 as
+// a measurement. All-failed batches are NOT invalid — the Fail column
+// already reports them honestly.
+const invalidBatch = (b) => !!b && b.requests > 0 && (b.failed ?? 0) < b.requests
+  && !b.output_tps && !b.ttft_p50_s && !b.e2e_p50_s && !b.decode_tps_mean;
 
 function api(path, opts = {}) {
   const key = localStorage.getItem(KEY_STORE) || "";
@@ -286,27 +293,65 @@ const dateOf = (r) => {
   return d ? d.replace("T", " ").replace("_", " ").slice(0, 16) : r.id;
 };
 
+// last /runs payload — showDetail merges a rerun combination from it
+// without re-fetching the list
+let resultsRuns = [];
+
 async function loadResults() {
   const msg = $("#results-msg");
   try {
     // newest first (the server sorts the index newest-first)
     const runs = await api("runs");
+    resultsRuns = runs;
     const tb = $("#results-table tbody");
     tb.innerHTML = "";
     if (!runs.length) { msg.textContent = "No stored runs yet."; return; }
     msg.textContent = "";
+    // nest reruns under their source run: a rerun combination is the root
+    // plus all its transitive descendants (orphans whose source is gone
+    // render as roots); children stay newest-first
+    const byId = new Map(runs.map((r) => [r.id, r]));
+    const parentOf = (r) =>
+      (r.rerun_of && byId.has(r.rerun_of) && r.rerun_of !== r.id ? r.rerun_of : null);
+    const kids = new Map();
     for (const r of runs) {
+      const p = parentOf(r);
+      if (p) { if (!kids.has(p)) kids.set(p, []); kids.get(p).push(r); }
+    }
+    const flat = [];
+    (function walk(list, depth) {
+      for (const r of list) {
+        flat.push([r, depth]);
+        walk(kids.get(r.id) || [], depth + 1);
+      }
+    })(runs.filter((r) => !parentOf(r)), 0);
+    for (const [r, depth] of flat) {
       const { known, models, other } = splitTags(r.tags);
       const st = stateOf(r);
+      // Failed column: records still missing in this run's dataset — own
+      // failures minus what a descendant rerun/fix already repaired — plus
+      // the planned timed slots no report in the grid ever measured
+      const own = r.failed_requests || 0;
+      const open = r.failed_open == null ? own : r.failed_open;
+      const missing = r.missing_datapoints || 0;
+      const bits = [];
+      if (open > 0) bits.push(open + " failed");
+      if (missing > 0) bits.push(missing + " missing");
+      const tip = bits.length
+        ? ' title="' + esc(bits.join(", ")) + '"'
+        : own > 0
+          ? ' title="all ' + own + " failed request" + (own === 1 ? "" : "s") + ' repaired by reruns"'
+          : "";
       const tr = document.createElement("tr");
       tr.innerHTML =
-        "<td>" + esc(dateOf(r)) + "</td>" +
+        '<td style="padding-left:' + (8 + depth * 20) + 'px">' + (depth ? "└ " : "") + esc(dateOf(r)) + "</td>" +
         '<td class="' + st.cls + '">' + esc(st.label) + "</td>" +
-        '<td class="' + (r.failed_requests > 0 ? "state-failed" : "") + '">' +
-          (r.failed_requests > 0
-            ? r.failed_requests +
-              ' <button type="button" class="btn ghost sm" data-rerun="' + esc(r.id) + '">rerun</button>'
-            : "") + "</td>" +
+        '<td class="' + (open > 0 ? "state-failed" : "") + '"' + tip + ">" +
+          (open > 0 || missing > 0
+            ? esc(bits.join(" · ")) +
+              ' <button type="button" class="btn ghost sm" data-fix="' + esc(r.id) + '">fix</button>'
+            : own > 0 ? "—" : "") + "</td>" +
+        "<td>" + esc(r.datapoints) + "</td>" +
         "<td>" + esc(known.engine) + "</td>" +
         "<td>" + esc((r.models && r.models.length ? r.models : models).join(", ")) + "</td>" +
         "<td>" + esc((r.contexts || []).map(fmtCtx).join(", ")) + "</td>" +
@@ -317,8 +362,8 @@ async function loadResults() {
         "<td>" + esc(known.gpu) + "</td>" +
         "<td>" + esc(other.join(", ")) + "</td>";
       tr.addEventListener("click", () => showDetail(r.id, tr));
-      const rb = tr.querySelector("[data-rerun]");
-      if (rb) rb.addEventListener("click", (e) => { e.stopPropagation(); rerunRun(r.id, rb); });
+      const fb = tr.querySelector("[data-fix]");
+      if (fb) fb.addEventListener("click", (e) => { e.stopPropagation(); fixRun(r.id, fb); });
       tb.appendChild(tr);
     }
   } catch (err) {
@@ -328,15 +373,15 @@ async function loadResults() {
 
 $("#refresh").addEventListener("click", loadResults);
 
-// rerun the failed requests of a stored run; the merged report lands as a
-// new indexed run tagged "rerun HH:MM"
-async function rerunRun(id, btn) {
+// complete a stored run: fire its missing datapoints + re-fire its open
+// failures; the merged report lands as a new indexed run tagged "fix HH:MM"
+async function fixRun(id, btn) {
   const msg = $("#results-msg");
   msg.classList.remove("err", "ok");
   btn.disabled = true;
   try {
-    await api("runs/" + encodeURIComponent(id) + "/rerun", { method: "POST" });
-    msg.textContent = "Rerun of " + id + " started — it shows up as a new run when it finishes.";
+    await api("runs/" + encodeURIComponent(id) + "/fix", { method: "POST" });
+    msg.textContent = "Fix of " + id + " started — it shows up as a new run when it finishes.";
     msg.classList.add("ok");
     pollStatus();
   } catch (err) {
@@ -354,19 +399,51 @@ function table(cols, rows) {
   return t;
 }
 
+// a batch summary counts as measured when it carries real metrics and at
+// least one successful request — carried-over garbage and all-failed
+// batches do not
+const batchMeasured = (b) =>
+  !!b && !invalidBatch(b) && (b.failed ?? 0) < (b.requests ?? 0);
+
+// the rerun combination containing id: root source run + every transitive
+// descendant rerun, oldest first (a run whose source is gone groups alone)
+function groupOf(id) {
+  const byId = new Map(resultsRuns.map((r) => [r.id, r]));
+  let root = byId.get(id);
+  const up = new Set([id]);
+  while (root && root.rerun_of && byId.has(root.rerun_of) && !up.has(root.rerun_of)) {
+    up.add(root.rerun_of);
+    root = byId.get(root.rerun_of);
+  }
+  const out = [];
+  const seen = new Set();
+  const stack = [root ? root.id : id];
+  while (stack.length) {
+    const s = stack.pop();
+    if (seen.has(s)) continue;
+    seen.add(s);
+    if (byId.has(s)) out.push(byId.get(s));
+    for (const k of resultsRuns) if (k.rerun_of === s && !seen.has(k.id)) stack.push(k.id);
+  }
+  return out.sort((a, b) => (a.finished_ts || 0) - (b.finished_ts || 0));
+}
+
 async function showDetail(id, tr) {
   for (const x of document.querySelectorAll("#results-table tbody tr")) x.classList.remove("sel");
   if (tr) tr.classList.add("sel");
   const d = $("#detail");
   d.hidden = false;
   d.innerHTML = "<p class='meta'>Loading…</p>";
-  let data;
+  const members = groupOf(id);
+  let datas;
   try {
-    data = await api("runs/" + encodeURIComponent(id));
+    datas = await Promise.all(
+      (members.length ? members : [{ id }]).map((m) => api("runs/" + encodeURIComponent(m.id))));
   } catch (err) {
     d.innerHTML = "<p class='meta'>" + esc(err.message) + "</p>";
     return;
   }
+  const data = datas.find((x) => (x.entry || {}).id === id) || datas[0];
   const e = data.entry || {};
   const rep = data.report;
   d.innerHTML = "";
@@ -382,16 +459,75 @@ async function showDetail(id, tr) {
     return;
   }
   if (rep.rerun_of) {
-    // a rerun copies the source report and re-fires ONLY the failed
-    // requests — say so, the full grid otherwise looks like a fresh run
-    const n = (rep.requests || []).filter((r) => r.rerun).length;
-    d.appendChild(Object.assign(document.createElement("p"), { className: "meta",
-      textContent: `Rerun of ${rep.rerun_of}: only the ${n} failed request${n === 1 ? "" : "s"} were re-fired; every other number is carried over from the source run.` }));
+    // a rerun/fix copies a source report — say what changed, the full grid
+    // otherwise looks like a fresh run
+    const fs = rep.fix_stats;
+    if (fs) {
+      d.appendChild(Object.assign(document.createElement("p"), { className: "meta",
+        textContent: `Fix of ${rep.rerun_of}: re-fired ${fs.repaired_records} invalid record(s) in place (${fs.repaired_ok} ok now), fired ${fs.fired_slots} missing batch slot(s) fresh (✚, ${fs.fired_requests} request(s)); every other number is carried over from the base run.` }));
+    } else {
+      const n = (rep.requests || []).filter((r) => r.rerun).length;
+      d.appendChild(Object.assign(document.createElement("p"), { className: "meta",
+        textContent: `Rerun of ${rep.rerun_of}: only the ${n} failed request${n === 1 ? "" : "s"} were re-fired; every other number is carried over from the source run.` }));
+    }
   }
 
-  if (Array.isArray(rep.models_detail)) {
+  // combination view: merge every member report slot by slot — a measured
+  // batch beats a carried-over garbage/all-failed one from any member;
+  // among measured batches the newest rerun wins
+  let shown = rep;
+  if (datas.length > 1 && Array.isArray(rep.models_detail)) {
+    const reports = datas.map((x) => x.report);
+    const base = reports.find((r) => r && Array.isArray(r.models_detail));
+    if (base) {
+      const merged = JSON.parse(JSON.stringify(base.models_detail));
+      const slotKey = (m, c, l, bi) => m.model + "|" + c.context + "|" + l.concurrency + "|" + bi;
+      const findBatch = (r, key) => {
+        const [model, ctx, conc, bi] = key.split("|");
+        for (const m of r.models_detail || []) if (String(m.model) === model)
+          for (const c of m.contexts || []) if (String(c.context) === ctx)
+            for (const l of c.levels || []) if (String(l.concurrency) === conc)
+              return (l.batches || [])[+bi];
+        return null;
+      };
+      const findBatches = (r, model, ctx, conc) => {
+        for (const m of r.models_detail || []) if (String(m.model) === String(model))
+          for (const c of m.contexts || []) if (String(c.context) === String(ctx))
+            for (const l of c.levels || []) if (String(l.concurrency) === String(conc))
+              return l.batches || [];
+        return [];
+      };
+      for (const m of merged) for (const c of m.contexts || []) for (const l of c.levels || []) {
+        // union of batch indices across members — a fix descendant fires
+        // slots its base never reached, extending the summary list
+        let nB = (l.batches || []).length;
+        for (const r of reports)
+          nB = Math.max(nB, findBatches(r, m.model, c.context, l.concurrency).length);
+        for (let bi = 0; bi < nB; bi++) {
+          const key = slotKey(m, c, l, bi);
+          let pick = findBatch(base, key);
+          for (const r of reports) {   // oldest → newest: a measured batch
+            if (r && r !== base) {     // beats a carried-over garbage one
+              const cand = findBatch(r, key);
+              if (cand != null && batchMeasured(cand)) pick = cand;
+            }
+          }
+          if (pick == null) for (const r of reports) {   // unmeasured fallback
+            const cand = findBatch(r, key);
+            if (cand != null) { pick = cand; break; }
+          }
+          if (pick != null) l.batches[bi] = pick;
+        }
+      }
+      shown = Object.assign({}, rep, { models_detail: merged });
+      d.appendChild(Object.assign(document.createElement("p"), { className: "meta",
+        textContent: "Combination of " + datas.length + " runs merged: ↻ marks batches a rerun repaired, ✚ batches a fix fired, ⚠ invalid = still missing." }));
+    }
+  }
+
+  if (Array.isArray(shown.models_detail)) {
     // unified grid report: one collapsible section per model, first expanded
-    rep.models_detail.forEach((m, i) => {
+    shown.models_detail.forEach((m, i) => {
       const head = document.createElement("h3");
       head.className = "model-toggle" + (i ? " collapsed" : "");
       head.textContent = "Model: " + m.model;
@@ -405,11 +541,18 @@ async function showDetail(id, tr) {
       const rows = [];
       for (const c of m.contexts || []) {
         for (const l of c.levels || []) {
-          (l.batches || []).forEach((b, bi) => rows.push([
-            fmtCtx(c.context), l.concurrency, bi === 0 ? "warm" : "run " + bi,
-            fmt(b.wall_s), b.requests, b.failed ?? 0, fmt(b.output_tps), fmt(b.total_tps),
-            fmt(b.req_s, 2), fmt(b.ttft_p50_s, 2), fmt(b.e2e_p50_s, 2),
-            fmt(b.decode_tps_mean), fmt(b.eff_concurrency, 2)]));
+          (l.batches || []).forEach((b, bi) => {
+            const inv = invalidBatch(b);
+            const v = (x, dp = 1) => (inv ? "" : fmt(x, dp));
+            rows.push([
+              fmtCtx(c.context), l.concurrency,
+              (bi === 0 ? "warm" : "run " + bi) + (inv ? " ⚠ invalid" : "") +
+                (b.rerun ? " ↻" + b.rerun : "") + (b.fix ? " ✚" : ""),
+              fmt(b.wall_s), b.requests, b.failed ?? 0,
+              v(b.output_tps), v(b.total_tps), v(b.req_s, 2),
+              v(b.ttft_p50_s, 2), v(b.e2e_p50_s, 2),
+              v(b.decode_tps_mean), v(b.eff_concurrency, 2)]);
+          });
         }
       }
       body.appendChild(table(
@@ -428,17 +571,17 @@ async function showDetail(id, tr) {
       d.appendChild(head);
       d.appendChild(body);
     });
-  } else if (Array.isArray(rep.runs)) {
+  } else if (Array.isArray(shown.runs)) {
     // legacy context-suite report: one row per timed run
     d.appendChild(table(
       ["Size", "Prompt", "Compl.", "TTFT s", "Prefill t/s", "Decode t/s", "E2E s", "Cached", "Note"],
-      rep.runs.map((r) => [r.size_label, r.prompt_tokens ?? "-", r.completion_tokens ?? "-",
+      shown.runs.map((r) => [r.size_label, r.prompt_tokens ?? "-", r.completion_tokens ?? "-",
         fmt(r.ttft_s, 2), fmt(r.prefill_tps), fmt(r.decode_tps), fmt(r.e2e_s),
         r.cached ? "yes" : "", r.note || ""])));
   } else {
-    d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: JSON.stringify(rep, null, 2).slice(0, 4000) }));
+    d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: JSON.stringify(shown, null, 2).slice(0, 4000) }));
   }
-  if (rep.notes) d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: rep.notes }));
+  if (shown.notes) d.appendChild(Object.assign(document.createElement("p"), { className: "meta", textContent: shown.notes }));
 }
 
 // ---------- compare ----------
@@ -638,6 +781,7 @@ function cmpPoints(runs) {
         for (const l of c.levels || []) {
           if (+l.concurrency < concRange[0] || +l.concurrency > concRange[1]) continue;
           for (const b of l.batches || []) {
+            if (invalidBatch(b)) continue; // measured nothing — not a datapoint
             const yv = b[metric];
             if (yv == null || Number.isNaN(+yv)) continue;
             const xv = xMode === "ctx" ? +c.context : +l.concurrency;
@@ -898,7 +1042,8 @@ function g3dRender() {
   const concs = [...new Set((m.contexts || []).flatMap((c) => (c.levels || []).map((l) => +l.concurrency)))].sort((a, b) => a - b);
   const cell = new Map(); // "ctx|conc" -> mean metric over batches
   for (const c of m.contexts || []) for (const l of c.levels || []) {
-    const vals = (l.batches || []).map((b) => +b[metric]).filter((v) => !Number.isNaN(v));
+    const vals = (l.batches || []).filter((b) => !invalidBatch(b))
+      .map((b) => +b[metric]).filter((v) => !Number.isNaN(v));
     if (!vals.length) continue;
     cell.set(+c.context + "|" + +l.concurrency, { y: vals.reduce((a, b) => a + b, 0) / vals.length, n: vals.length });
   }

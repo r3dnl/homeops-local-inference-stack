@@ -16,6 +16,8 @@ exposes:
   GET  /runs              run index (all stored runs, incl. local ones,
                           newest first)
   GET  /runs/{run_id}     stored run: index entry + full report JSON
+  POST /runs/{run_id}/fix complete a stored parallel run: fire the
+                          missing datapoints + re-fire open failures
   POST /runs/select       {"run": "<id>"} — pick the run the dashboard
                           table shows (bench_selected_ctx_value)
   GET  /bench             runs started by this process, newest first
@@ -254,17 +256,118 @@ def context_medians(report: dict) -> dict[str, dict[str, float]]:
     return dict(sorted(out.items()))
 
 
+def is_invalid_record(r: dict) -> bool:
+    # keep in sync with parallel_bench.is_invalid_record — server.py runs as
+    # benchmarks.server under uvicorn and cannot import the suite script.
+    if r.get("error"):
+        return True
+    return (r.get("prompt_tokens", -1) == -1
+            and not r.get("completion_tokens") and not r.get("ttft_s"))
+
+
 def count_failed(report: dict) -> int:
-    """Failed requests in a stored report (parallel suite: requests[].error;
-    context suite: runs[].note starting with 'error:')."""
+    """Failed requests in a stored report (parallel suite: requests[].error or
+    invalid zero-token records; context suite: runs[].note starting with
+    'error:')."""
     reqs = report.get("requests")
     if isinstance(reqs, list):
-        return sum(1 for r in reqs if isinstance(r, dict) and r.get("error"))
+        return sum(1 for r in reqs if isinstance(r, dict) and is_invalid_record(r))
     runs = report.get("runs")
     if isinstance(runs, list):
         return sum(1 for r in runs
                    if isinstance(r, dict) and str(r.get("note", "")).startswith("error:"))
     return 0
+
+
+def batch_measured(b: dict | None) -> bool:
+    # keep in sync with parallel_bench.batch_measured (same ast-extraction
+    # reason as is_invalid_record above)
+    return bool(b) and b.get("requests", 0) > 0 and b.get("failed", 0) < b["requests"] \
+        and bool(b.get("output_tps") or b.get("ttft_p50_s") or b.get("e2e_p50_s")
+                 or b.get("decode_tps_mean"))
+
+
+def planned_slots(report: dict) -> list:
+    # keep in sync with parallel_bench.planned_slots
+    runs = report.get("runs_per_combo") or 0
+    out = []
+    for md in report.get("models_detail") or []:
+        for c in md.get("contexts") or []:
+            for l in c.get("levels") or []:
+                out += [(md["model"], c["context"], l["concurrency"], bi)
+                        for bi in range(runs)]
+    return out
+
+
+def measured_slots(report: dict) -> set:
+    # keep in sync with parallel_bench.measured_slots
+    out = set()
+    for md in report.get("models_detail") or []:
+        for c in md.get("contexts") or []:
+            for l in c.get("levels") or []:
+                for bi, s in enumerate(l.get("batches") or []):
+                    if batch_measured(s):
+                        out.add((md["model"], c["context"], l["concurrency"], bi))
+    return out
+
+
+def record_key(r: dict) -> tuple:
+    """Stable identity of a parallel-bench record across reruns —
+    rerun_report updates failed records in place (same model/context/
+    level/batch/seed), so the same key reappears in every descendant."""
+    return (r.get("model"), r.get("context"), r.get("level"),
+            r.get("batch"), r.get("role"), r.get("seed"))
+
+
+def compute_open(lineage: dict) -> None:
+    """Fill in L["open"] and L["missing"] per run.
+
+    open: invalid records that none of the transitive descendant reruns
+    repaired (a record counts as repaired once any deeper report in the
+    run's subtree measured it valid).
+    missing: planned timed slots that no report in the run's lineage group
+    (root + all descendants) ever measured — the holes the merged Results
+    view shows, and what POST /runs/{id}/fix fires.
+
+    lineage maps run id -> {"parent": id|None, "invalid": set,
+    "valid": set, "planned": set, "measured": set}; a parent missing from
+    the map (deleted source run) makes the run a root. Cycle-safe."""
+    children: dict = {}
+    for stem, L in lineage.items():
+        p = L.get("parent")
+        if p and p in lineage and p != stem:
+            children.setdefault(p, []).append(stem)
+
+    def subtree(root: str) -> list:
+        out, seen, stack = [], {root}, [root]
+        while stack:
+            s = stack.pop()
+            out.append(s)
+            for c in children.get(s, ()):
+                if c not in seen:
+                    seen.add(c)
+                    stack.append(c)
+        return out
+
+    def root_of(stem: str) -> str:
+        seen = {stem}
+        while True:
+            p = lineage.get(stem, {}).get("parent")
+            if not p or p not in lineage or p in seen:
+                return stem
+            seen.add(p)
+            stem = p
+
+    for stem, L in lineage.items():
+        repaired: set = set()
+        for s in subtree(stem):
+            if s != stem:
+                repaired |= lineage[s]["valid"]
+        L["open"] = len(L["invalid"] - repaired)
+        gmeasured: set = set()
+        for s in subtree(root_of(stem)):
+            gmeasured |= lineage[s].get("measured") or set()
+        L["missing"] = len((L.get("planned") or set()) - gmeasured)
 
 
 class Run:
@@ -315,6 +418,7 @@ class BenchService:
         """Discover stored runs: runs.jsonl lines + the suite's report JSONs
         (the latter also picks up host-side local runs)."""
         seen: dict[str, dict[str, Any]] = {}
+        lineage: dict[str, dict[str, Any]] = {}   # parallel-run id -> rerun bookkeeping
         selected: str | None = None
         if RUNS_INDEX.exists():
             for line in RUNS_INDEX.read_text().splitlines():
@@ -364,6 +468,29 @@ class BenchService:
             # retro-fit: old runs.jsonl lines have no failed count, but the
             # report file does — recompute from it on every scan
             entry["failed_requests"] = count_failed(report)
+            reqs = report.get("requests")
+            if isinstance(reqs, list):
+                # parallel report: track the rerun lineage so the Results
+                # view can nest reruns and subtract records a descendant
+                # rerun already repaired
+                parent = report.get("rerun_of")
+                lineage[f.stem] = {
+                    "parent": Path(parent).stem if parent else None,
+                    "invalid": {record_key(r) for r in reqs
+                                if isinstance(r, dict) and is_invalid_record(r)},
+                    "valid": {record_key(r) for r in reqs
+                              if isinstance(r, dict) and not is_invalid_record(r)},
+                    "total": len(reqs),
+                    "planned": set(planned_slots(report)),
+                    "measured": measured_slots(report),
+                }
+                entry["rerun_of"] = lineage[f.stem]["parent"]
+            else:
+                runs_n = report.get("runs")
+                n_runs = len(runs_n) if isinstance(runs_n, list) else 0
+                entry["rerun_of"] = None
+                entry["failed_open"] = entry["failed_requests"]
+                entry["datapoints"] = n_runs - entry["failed_requests"]
             seen[f.stem] = entry
         for entry in seen.values():
             # new records carry a tags list; legacy ones a single tag (jsonl
@@ -371,6 +498,18 @@ class BenchService:
             if "tags" not in entry:
                 legacy = entry.get("tag") or ""
                 entry["tags"] = [legacy] if legacy else []
+        compute_open(lineage)
+        for stem, L in lineage.items():
+            e = seen.get(stem)
+            if e is not None:
+                e["failed_open"] = L["open"]
+                e["datapoints"] = L["total"] - L["open"]
+                e["missing_datapoints"] = L["missing"]
+        for e in seen.values():
+            # entries whose report file is gone (index-only) carry no lineage
+            e.setdefault("rerun_of", None)
+            e.setdefault("failed_open", e.get("failed_requests", 0))
+            e.setdefault("missing_datapoints", 0)
         # newest first by finished timestamp
         self.index = {k: v for k, v in sorted(
             seen.items(), key=lambda kv: kv[1].get("finished_ts") or 0, reverse=True)}
@@ -444,9 +583,10 @@ class BenchService:
         threading.Thread(target=self._reap, args=(run, log), daemon=True).start()
         return run
 
-    def rerun(self, run_id: str) -> Run:
-        """Re-fire the failed requests of a stored parallel run (same log +
-        reap machinery as start(); the suite writes a new tagged report)."""
+    def fix(self, run_id: str) -> Run:
+        """Complete a stored parallel run: fire the datapoints its grid is
+        still missing and re-fire any open invalid records (same log + reap
+        machinery as start(); the suite writes a new tagged report)."""
         if self.active() is not None:
             raise HTTPException(status_code=409, detail="a benchmark run is already in flight")
         if not SUITE.exists():
@@ -464,18 +604,25 @@ class BenchService:
             report = json.loads(path.read_text())
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"unreadable report {rf}: {exc}")
-        if count_failed(report) == 0:
-            raise HTTPException(status_code=400, detail=f"run {run_id} has no failed requests to rerun")
+        if not isinstance(report.get("models_detail"), list):
+            raise HTTPException(status_code=400,
+                                detail=f"run {run_id} is not a parallel-suite report — nothing to fix")
+        n_missing = entry.get("missing_datapoints") or 0
+        n_open = entry.get("failed_open") or 0
+        if n_missing == 0 and n_open == 0:
+            raise HTTPException(status_code=400,
+                                detail=f"run {run_id} has nothing to fix "
+                                       f"(no missing datapoints, no open failures)")
         run = Run(time.strftime("%Y%m%d-%H%M%S"), BenchRequest())
         # carry the original run's tags (engine/hostname/model ...) plus a
-        # rerun marker so the Results table shows them like any other run
-        run.tags = list(entry.get("tags") or report.get("tags") or []) + [f"rerun {time.strftime('%H:%M')}"]
+        # fix marker so the Results table shows them like any other run
+        run.tags = list(entry.get("tags") or report.get("tags") or []) + [f"fix {time.strftime('%H:%M')}"]
         self.runs[run.id] = run
         RESULTS_DIR.mkdir(parents=True, exist_ok=True)
         log_path = RESULTS_DIR / f"{run.id}.log"
         log = open(log_path, "w")
         run._proc = subprocess.Popen(
-            [sys.executable, str(SUITE), "--rerun-of", str(path)],
+            [sys.executable, str(SUITE), "--fix-of", str(path)],
             env=dict(os.environ), cwd=str(REPO_ROOT),
             stdout=log, stderr=subprocess.STDOUT)
         run.state = "running"
@@ -607,10 +754,10 @@ async def runs_get(run_id: str) -> dict:
     return {"entry": entry, "report": report}
 
 
-@app.post("/runs/{run_id}/rerun", status_code=202)
-async def runs_rerun(run_id: str) -> dict:
+@app.post("/runs/{run_id}/fix", status_code=202)
+async def runs_fix(run_id: str) -> dict:
     svc._load_index()  # a run started host-side may not be in the index yet
-    return svc.rerun(run_id).to_dict()
+    return svc.fix(run_id).to_dict()
 
 
 @app.post("/runs/select")
