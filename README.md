@@ -15,7 +15,6 @@ A minimal local inference stack: one GPU, two switchable modes — the
 [PolyStrata](https://github.com/VecSzn/PolyStrata) (host process) — one
 OpenAI-compatible endpoint on port **8020**, plus a benchmark service with a
 small GUI on port **8040**.
-Stripped-down, cleaned version of `~/repos/qwen3.8-27b-rtx5090`.
 
 | Engine (compose profile) | Model served | Format |
 |---|---|---|
