@@ -81,6 +81,11 @@ basalt_pack() {
     #   python3 tools/convert/convert.py --checkpoint ./Mistral-5-Nano-Preview \
     #     --out "${MODEL_DIR}/Mistral-5-Nano-Preview-MXFP4.basalt" --workers 16
     mistral5)           echo "mistralai/NemoChonk-Nano-95B-A7B-Preview Mistral-5-Nano-Preview-MXFP4.basalt mistral5 fp8 local" ;;
+    # dense 30B, prebuilt pack of Meta's NVFP4 release bytes; carries the
+    # vision tower + DFlash 2 drafter (engine-level vision dynamic applies,
+    # no per-entry vision key). int8 KV = 256K context on the card; the 1M
+    # ceiling needs --kv nvfp4 (3.7 KiB/position on the 13 global layers).
+    muse-glimmer-1.5)   echo "jesdga/Muse-Glimmer-1.5-Basalt Muse-Glimmer-1.5-30B-NVFP4.basalt muse-glimmer-1.5 int8" ;;
     *) return 1 ;;
   esac
 }
@@ -196,7 +201,7 @@ if [ -n "${BASALT_MODELS}" ]; then
   ENTRIES=()
   for bid in ${BASALT_MODELS}; do
     spec="$(basalt_pack "${bid}")" || {
-      echo "BASALT_MODELS: unknown id '${bid}' — known: qwen3.8-27b qwen4-35b-a3b inkling-2-mini qwen3.6-35b-a3b gemma-4-26b-a4b qwen3.8-flash-next hy4-flash mistral5 (sizes/RAM needs: .env.example)" >&2
+      echo "BASALT_MODELS: unknown id '${bid}' — known: qwen3.8-27b qwen4-35b-a3b inkling-2-mini qwen3.6-35b-a3b gemma-4-26b-a4b qwen3.8-flash-next hy4-flash mistral5 muse-glimmer-1.5 (sizes/RAM needs: .env.example)" >&2
       exit 1
     }
     # shellcheck disable=SC2086  # word-split the fixed 4-5 field table row
@@ -237,15 +242,18 @@ if [ -n "${BASALT_MODELS}" ]; then
     tail=""
     case "${bflags}" in *" ssd "*) tail=", \"stall-seconds\": 120" ;; esac
     # Per-model tuned extras beyond the table fields (keys models.md allows
-    # per entry): the 8-lane pool on the four packs that run it — mistral5
+    # per entry): the 8-lane pool on the five packs that run it — mistral5
     # carries none — the long-context profiles with their YaRN keys (qwen4
     # 1M, flash-next 512K), and mistral5's native 1M ceiling (no YaRN —
-    # 1,048,576 is max_position_embeddings) with vision off.
+    # 1,048,576 is max_position_embeddings) with vision off. Glimmer keeps
+    # the engine-default 262144 context: int8 KV + 14.6 GiB of weights fit
+    # the 32 GiB card with room; its 1M ceiling would need --kv nvfp4.
     case "${bid}" in
       qwen4-35b-a3b)      bextra=', "max-running": 8, "max-context": 1048576, "rope-scaling": "yarn", "rope-scale": 4' ;;
       qwen3.8-27b)        bextra=', "max-running": 8' ;;
       qwen3.8-flash-next) bextra=', "max-running": 8, "max-context": 524288, "rope-scaling": "yarn", "rope-scale": 2' ;;
       inkling-2-mini)     bextra=', "max-running": 8' ;;
+      muse-glimmer-1.5)   bextra=', "max-running": 8' ;;
       mistral5)           bextra=', "vision": "off", "max-context": 1048576' ;;
       *)                  bextra='' ;;
     esac
