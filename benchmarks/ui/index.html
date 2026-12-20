@@ -191,12 +191,54 @@
       <!-- 3D surface: concurrency x context vs one metric -->
       <section class="pane" id="p-surface" role="tabpanel" hidden>
         <div class="row cmp-toolbar">
-          <label>Run <select id="g3d-run"></select></label>
           <label id="g3d-model-wrap" hidden>Model <select id="g3d-model"></select></label>
+          <label id="g3d-engine-wrap" hidden>Engine <select id="g3d-engine"></select></label>
           <label>Metric <select id="g3d-metric"></select></label>
           <label class="check"><input type="checkbox" id="g3d-color" checked> color by value</label>
           <span class="grow"></span>
           <button type="button" class="btn ghost sm" id="g3d-refresh">Refresh</button>
+        </div>
+        <div class="fieldset">
+          <div class="fs-title">Runs <span class="u">multi-select · reruns combined into one row</span></div>
+          <div class="row cmp-filters">
+            <label>From <input type="date" id="g3d-date-from"></label>
+            <label>To <input type="date" id="g3d-date-to"></label>
+            <button type="button" class="btn ghost sm" id="g3d-date-clear">Clear</button>
+            <span class="grow"></span>
+            <button type="button" class="btn ghost sm" id="g3d-all">All</button>
+            <button type="button" class="btn ghost sm" id="g3d-none">None</button>
+          </div>
+          <div class="tablewrap cmp-runs-table"><table id="g3d-runs-table">
+            <thead><tr><th aria-label="select"></th><th>Date</th><th>State</th><th>Engine</th><th>Model(s)</th><th>Context(s)</th><th>Conc-lvls</th><th>Warm-up</th></tr></thead>
+            <tbody></tbody>
+          </table></div>
+        </div>
+        <div class="fieldset cmp-side">
+          <div class="fs-title">Load ranges</div>
+          <div class="field">
+            <label for="g3d-conc">Concurrency <span class="val" id="g3d-conc-val"></span></label>
+            <div id="g3d-conc" class="slider"></div>
+          </div>
+          <div class="field">
+            <label for="g3d-ctx">Contexts <span class="val" id="g3d-ctx-val"></span></label>
+            <div id="g3d-ctx" class="slider"></div>
+          </div>
+          <div class="field row-toggles">
+            <label>Warm-up
+              <select id="g3d-warmup">
+                <option value="any">any</option>
+                <option value="on">on</option>
+                <option value="off">off</option>
+              </select>
+            </label>
+            <label>Cache probe
+              <select id="g3d-probe-f">
+                <option value="any">any</option>
+                <option value="yes">with data</option>
+                <option value="no">without</option>
+              </select>
+            </label>
+          </div>
         </div>
         <div class="metric-def"><span class="u" id="g3d-metric-def"></span></div>
         <div class="fieldset">

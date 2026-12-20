@@ -673,8 +673,8 @@ async function loadCompare() {
   }
 }
 
-function cmpRunPasses(r) {
-  const wu = $("#cmp-warmup").value, pb = $("#cmp-probe-f").value;
+// warm-up / cache-probe run filters, shared by the Compare and 3D tabs
+function runPassesLoad(r, wu, pb) {
   if (wu === "on" && !r.warmup) return false;
   if (wu === "off" && r.warmup) return false;
   if (pb !== "any") {
@@ -685,12 +685,19 @@ function cmpRunPasses(r) {
   }
   return true;
 }
+function cmpRunPasses(r) { return runPassesLoad(r, $("#cmp-warmup").value, $("#cmp-probe-f").value); }
+
+// date-range part of the run filters, shared by the Compare and 3D tabs
+function dateInRange(r, from, to) {
+  const d = (r.finished_at || r.started_at || "").slice(0, 10);
+  if (from && (!d || d < from)) return false;
+  if (to && (!d || d > to)) return false;
+  return true;
+}
 
 // date + model filters narrow the run selection list (empty model set = all)
 function cmpRunMatches(r) {
-  const d = (r.finished_at || r.started_at || "").slice(0, 10);
-  if (cmpFilter.from && (!d || d < cmpFilter.from)) return false;
-  if (cmpFilter.to && (!d || d > cmpFilter.to)) return false;
+  if (!dateInRange(r, cmpFilter.from, cmpFilter.to)) return false;
   if (cmpFilter.models.size) {
     const { models } = splitTags(r.tags);
     const ms = r.models && r.models.length ? r.models : models;
@@ -757,10 +764,10 @@ function cmpRenderModelFilter() {
   }
 }
 
-function cmpRenderRunList() {
-  const tb = $("#cmp-runs-table tbody");
+// one row per rerun group; ticking a group includes every member run —
+// the run-table renderer shared by the Compare and 3D tabs
+function renderRunTable(tb, groups, selected, rowOk, onToggle) {
   tb.innerHTML = "";
-  const groups = cmpGroups().filter((g) => g.members.some(cmpRunMatches));
   if (!groups.length) {
     tb.innerHTML = '<tr><td colspan="8" class="dim">' +
       (cmpData.index.length ? "No runs match the filters." : "No stored runs yet.") + "</td></tr>";
@@ -770,8 +777,8 @@ function cmpRenderRunList() {
     const newest = g.members[0];
     const { known } = splitTags(newest.tags);
     const st = stateOf(newest);
-    const rowPass = g.members.some((r) => cmpRunPasses(r) && cmpRunMatches(r));
-    const selCount = g.members.filter((r) => cmpSelected.has(r.id)).length;
+    const rowPass = g.members.some(rowOk);
+    const selCount = g.members.filter((r) => selected.has(r.id)).length;
     const tr = document.createElement("tr");
     if (!rowPass) tr.classList.add("dim-row");
     tr.title = st.label + (rowPass ? "" : " (filtered out)");
@@ -788,67 +795,89 @@ function cmpRenderRunList() {
     const cb = tr.querySelector("input");
     cb.checked = selCount === g.members.length;
     cb.indeterminate = selCount > 0 && selCount < g.members.length;
-    cb.addEventListener("change", () => {
-      for (const m of g.members) { if (cb.checked) cmpSelected.add(m.id); else cmpSelected.delete(m.id); }
-      cmpRender();
-    });
+    cb.addEventListener("change", () => onToggle(g, cb.checked));
     tr.addEventListener("click", (e) => { if (e.target !== cb) cb.click(); });
     tb.appendChild(tr);
   }
 }
 
-function cmpBuildSliders() {
+function cmpRenderRunList() {
+  renderRunTable($("#cmp-runs-table tbody"),
+    cmpGroups().filter((g) => g.members.some(cmpRunMatches)),
+    cmpSelected,
+    (r) => cmpRunPasses(r) && cmpRunMatches(r),
+    (g, on) => {
+      for (const m of g.members) { if (on) cmpSelected.add(m.id); else cmpSelected.delete(m.id); }
+      cmpRender();
+    });
+}
+
+// conc + ctx range sliders over the run index — the Load-ranges fields shared
+// by both tabs. prev = handles from an earlier build (destroyed); onSlide
+// re-renders the chart. Initializes the value labels but does not render —
+// the caller renders right after assigning its slider handles.
+function buildLoadSliders(ids, prev, onSlide) {
   const levels = [], ctxs = new Set();
   for (const r of cmpData.index) {
     for (const l of r.levels || []) levels.push(+l);
     for (const c of r.contexts || []) ctxs.add(+c);
   }
-  cmpCtxValues = [...ctxs].sort((a, b) => a - b);
-  if (cmpSliders) {
-    cmpSliders.conc.destroy();
-    if (cmpSliders.ctx) cmpSliders.ctx.destroy();
-    cmpSliders = null;
-  }
-  $("#cmp-conc").innerHTML = ""; $("#cmp-ctx").innerHTML = "";
+  const ctxValues = [...ctxs].sort((a, b) => a - b);
+  if (prev) { prev.conc.destroy(); if (prev.ctx) prev.ctx.destroy(); }
+  $(ids.conc).innerHTML = ""; $(ids.ctx).innerHTML = "";
   let lo = levels.length ? Math.min(...levels) : 1;
   let hi = levels.length ? Math.max(...levels) : 16;
   if (hi <= lo) hi = lo + 1;
-  const conc = noUiSlider.create($("#cmp-conc"), { start: [lo, hi], connect: true, step: 1, range: { min: lo, max: hi } });
-  cmpSliders = { conc, ctx: null };
-  const syncConc = () => {
+  const conc = noUiSlider.create($(ids.conc), { start: [lo, hi], connect: true, step: 1, range: { min: lo, max: hi } });
+  const syncConc = (fire) => {
     const [a, b] = conc.get().map(Number);
-    $("#cmp-conc-val").textContent = a === b ? String(a) : a + "–" + b;
-    cmpRenderCharts();
+    $(ids.concVal).textContent = a === b ? String(a) : a + "–" + b;
+    if (fire) onSlide();
   };
-  for (const ev of ["slide", "change"]) conc.on(ev, syncConc);
-  const ctxField = $("#cmp-ctx").closest(".field");
-  if (cmpCtxValues.length > 1) {
+  for (const ev of ["slide", "change"]) conc.on(ev, () => syncConc(true));
+  const ctxField = $(ids.ctx).closest(".field");
+  let ctx = null;
+  if (ctxValues.length > 1) {
     ctxField.hidden = false;
-    const ctx = noUiSlider.create($("#cmp-ctx"), {
-      start: [0, cmpCtxValues.length - 1], connect: true, step: 1, range: { min: 0, max: cmpCtxValues.length - 1 },
+    ctx = noUiSlider.create($(ids.ctx), {
+      start: [0, ctxValues.length - 1], connect: true, step: 1, range: { min: 0, max: ctxValues.length - 1 },
     });
-    cmpSliders.ctx = ctx;
-    const syncCtx = () => {
+    const syncCtx = (fire) => {
       const [a, b] = ctx.get().map(Number);
-      $("#cmp-ctx-val").textContent = a === b ? fmtCtx(cmpCtxValues[a]) : fmtCtx(cmpCtxValues[a]) + "–" + fmtCtx(cmpCtxValues[b]);
-      cmpRenderCharts();
+      $(ids.ctxVal).textContent = a === b ? fmtCtx(ctxValues[a]) : fmtCtx(ctxValues[a]) + "–" + fmtCtx(ctxValues[b]);
+      if (fire) onSlide();
     };
-    for (const ev of ["slide", "change"]) ctx.on(ev, syncCtx);
+    for (const ev of ["slide", "change"]) ctx.on(ev, () => syncCtx(true));
+    syncCtx(false); // show the observed range before the first drag
   } else {
     ctxField.hidden = true;
-    $("#cmp-ctx-val").textContent = cmpCtxValues.length ? fmtCtx(cmpCtxValues[0]) : "";
+    $(ids.ctxVal).textContent = ctxValues.length ? fmtCtx(ctxValues[0]) : "";
   }
-  syncConc();
+  syncConc(false);
+  return { conc, ctx, ctxValues };
+}
+
+// conc/ctx bounds from a tab's slider handles (no handles = no filtering)
+function loadRangeBounds(sliders, ctxValues) {
+  const concRange = sliders && sliders.conc ? sliders.conc.get().map(Number) : [0, Infinity];
+  const ctxRange = sliders && sliders.ctx ? sliders.ctx.get().map(Number) : [0, ctxValues.length - 1];
+  const ctxLo = ctxValues.length ? ctxValues[Math.min(ctxRange[0], ctxValues.length - 1)] : -Infinity;
+  const ctxHi = ctxValues.length ? ctxValues[Math.min(ctxRange[1], ctxValues.length - 1)] : Infinity;
+  return { concLo: concRange[0], concHi: concRange[1], ctxLo, ctxHi };
+}
+
+function cmpBuildSliders() {
+  cmpSliders = buildLoadSliders(
+    { conc: "#cmp-conc", ctx: "#cmp-ctx", concVal: "#cmp-conc-val", ctxVal: "#cmp-ctx-val" },
+    cmpSliders, cmpRenderCharts);
+  cmpCtxValues = cmpSliders.ctxValues;
 }
 
 function cmpPoints(runs) {
   const metric = $("#cmp-metric").value;
   const xMode = $("#cmp-x").value;
   const group = $("#cmp-group").value;
-  const concRange = cmpSliders && cmpSliders.conc ? cmpSliders.conc.get().map(Number) : [0, Infinity];
-  const ctxRange = cmpSliders && cmpSliders.ctx ? cmpSliders.ctx.get().map(Number) : [0, cmpCtxValues.length - 1];
-  const ctxLo = cmpCtxValues.length ? cmpCtxValues[Math.min(ctxRange[0], cmpCtxValues.length - 1)] : -Infinity;
-  const ctxHi = cmpCtxValues.length ? cmpCtxValues[Math.min(ctxRange[1], cmpCtxValues.length - 1)] : Infinity;
+  const { concLo, concHi, ctxLo, ctxHi } = loadRangeBounds(cmpSliders, cmpCtxValues);
   const series = new Map();
   for (const r of runs) {
     const rep = cmpData.details.get(r.id);
@@ -868,7 +897,7 @@ function cmpPoints(runs) {
       for (const c of m.contexts || []) {
         if (+c.context < ctxLo || +c.context > ctxHi) continue;
         for (const l of c.levels || []) {
-          if (+l.concurrency < concRange[0] || +l.concurrency > concRange[1]) continue;
+          if (+l.concurrency < concLo || +l.concurrency > concHi) continue;
           for (const b of l.batches || []) {
             if (invalidBatch(b)) continue; // measured nothing — not a datapoint
             const yv = b[metric];
@@ -1098,6 +1127,13 @@ $("#cmp-none").addEventListener("click", () => { cmpSelected.clear(); cmpRender(
 $("#g3d-metric").innerHTML = CMP_METRICS.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join("");
 syncMetricDefs();
 
+// the 3D tab keeps its own run selection — Compare's cmpSelected stays untouched
+let g3dSelected = new Set();
+let g3dKnown = new Set();  // ids present at the last visit; newer runs get ticked
+let g3dInited = false;
+const g3dFilter = { from: "", to: "" }; // date bounds from the tab's From/To inputs
+let g3dSliders = null;     // {conc, ctx|null, ctxValues} load-range sliders
+
 async function loadSurface() {
   const msg = $("#g3d-msg");
   msg.textContent = ""; msg.className = "msg";
@@ -1105,54 +1141,149 @@ async function loadSurface() {
     if (!cmpData) msg.textContent = "Loading…";
     await ensureCmpData();
     msg.textContent = "";
-    g3dPopulateRuns();
+    g3dBuildSliders();
+    g3dPopulateControls();
     g3dRender();
   } catch (err) {
     if (err.message !== "unauthorized") { msg.textContent = err.message; msg.classList.add("err"); }
   }
 }
 
-function g3dPopulateRuns() {
-  const sel = $("#g3d-run"), prev = sel.value;
-  sel.innerHTML = cmpData.index.map((r) => {
-    const { known, models } = splitTags(r.tags);
-    const name = (r.models && r.models.length ? r.models : models).join(", ") || "—";
-    return `<option value="${esc(r.id)}">${esc(dateOf(r) + " · " + (known.engine || "—") + " · " + name)}</option>`;
-  }).join("");
-  if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
+// a run contributes when it falls inside the date bounds, its engine tag
+// matches the engine filter (empty = any) and it carries the selected model
+// (empty = any)
+function g3dRunMatches(r) {
+  if (!dateInRange(r, g3dFilter.from, g3dFilter.to)) return false;
+  const engine = $("#g3d-engine").value;
+  if (engine && (splitTags(r.tags).known.engine || "") !== engine) return false;
+  const model = $("#g3d-model").value;
+  if (model && !runModels(r).includes(model)) return false;
+  return true;
+}
+
+function g3dPopulateControls() {
+  const index = cmpData.index;
+  // selection defaults mirror Compare: latest run on the first visit, and
+  // runs that finished since the last visit get ticked on every visit after
+  if (!g3dInited) {
+    g3dInited = true;
+    g3dSelected = new Set(index.length ? [index[0].id] : []);
+  } else {
+    for (const r of index) if (!g3dKnown.has(r.id)) g3dSelected.add(r.id);
+  }
+  g3dKnown = new Set(index.map((r) => r.id));
+  for (const id of g3dSelected) if (!g3dKnown.has(id)) g3dSelected.delete(id);
+
+  const mWrap = $("#g3d-model-wrap"), mSel = $("#g3d-model"), prevM = mSel.value;
+  const models = [...new Set(index.flatMap(runModels))].sort();
+  mSel.innerHTML = '<option value="">all models</option>'
+    + models.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
+  mWrap.hidden = models.length < 2;
+  mSel.value = models.includes(prevM) ? prevM : "";
+
+  const eWrap = $("#g3d-engine-wrap"), eSel = $("#g3d-engine"), prevE = eSel.value;
+  const engines = [...new Set(index.map((r) => splitTags(r.tags).known.engine).filter(Boolean))].sort();
+  eSel.innerHTML = '<option value="">all engines</option>'
+    + engines.map((e) => `<option value="${esc(e)}">${esc(e)}</option>`).join("");
+  eWrap.hidden = engines.length < 2;
+  eSel.value = engines.includes(prevE) ? prevE : "";
+
+  g3dRenderRuns();
+}
+
+function g3dRunPasses(r) { return runPassesLoad(r, $("#g3d-warmup").value, $("#g3d-probe-f").value); }
+
+function g3dBuildSliders() {
+  g3dSliders = buildLoadSliders(
+    { conc: "#g3d-conc", ctx: "#g3d-ctx", concVal: "#g3d-conc-val", ctxVal: "#g3d-ctx-val" },
+    g3dSliders, g3dRender);
+}
+
+// the Compare tab's run table, wired to the 3D tab's own selection and filters
+function g3dRenderRuns() {
+  renderRunTable($("#g3d-runs-table tbody"),
+    cmpGroups().filter((g) => g.members.some(g3dRunMatches)),
+    g3dSelected,
+    (r) => g3dRunPasses(r) && g3dRunMatches(r),
+    (g, on) => {
+      for (const m of g.members) { if (on) g3dSelected.add(m.id); else g3dSelected.delete(m.id); }
+      g3dRenderRuns(); g3dRender();
+    });
 }
 
 let g3dYaw = 0; // view spin around the vertical metric axis; dragging the chart updates it
+
+// merge the datapoints of every contributing run into one cell map: batches
+// landing on the same concurrency × context cell sum into one mean — the
+// Compare tab's combination rule, applied across the whole selection.
+// Optional bounds (the Load-ranges sliders) drop out-of-range cells.
+function g3dCombine(runs, metric, usedModel, bounds) {
+  const b = bounds || { concLo: -Infinity, concHi: Infinity, ctxLo: -Infinity, ctxHi: Infinity };
+  const cell = new Map(); // "ctx|conc" -> {sum, n}
+  const ctxSet = new Set(), concSet = new Set(), contrib = new Set(), modelsSeen = new Set();
+  let firstModel = "", gridSeen = false;
+  for (const r of runs) {
+    const rep = cmpData.details.get(r.id);
+    if (!rep || !Array.isArray(rep.models_detail)) continue; // legacy runs have no grid
+    gridSeen = true;
+    for (const m of rep.models_detail) {
+      if (usedModel && m.model !== usedModel) continue;
+      if (!firstModel) firstModel = m.model;
+      modelsSeen.add(m.model);
+      for (const c of m.contexts || []) {
+        if (+c.context < b.ctxLo || +c.context > b.ctxHi) continue;
+        ctxSet.add(+c.context);
+        for (const l of c.levels || []) {
+          if (+l.concurrency < b.concLo || +l.concurrency > b.concHi) continue;
+          concSet.add(+l.concurrency);
+          for (const b of l.batches || []) {
+            if (invalidBatch(b)) continue; // measured nothing — not a datapoint
+            const yv = +b[metric];
+            if (Number.isNaN(yv)) continue;
+            const k = +c.context + "|" + +l.concurrency;
+            const e = cell.get(k) || { sum: 0, n: 0 };
+            e.sum += yv; e.n++;
+            cell.set(k, e);
+            contrib.add(r.id);
+          }
+        }
+      }
+    }
+  }
+  for (const [k, e] of cell) cell.set(k, { y: e.sum / e.n, n: e.n });
+  return {
+    cell,
+    ctxs: [...ctxSet].sort((a, b) => a - b),
+    concs: [...concSet].sort((a, b) => a - b),
+    contrib, firstModel, modelsSeen, gridSeen,
+  };
+}
 
 function g3dRender() {
   const host = $("#g3d-chart"), legend = $("#g3d-legend");
   host.innerHTML = ""; legend.innerHTML = "";
   if (!cmpData) return;
-  const rep = $("#g3d-run").value ? cmpData.details.get($("#g3d-run").value) : null;
-  if (!rep || !Array.isArray(rep.models_detail) || !rep.models_detail.length) {
-    host.innerHTML = '<p class="dim">No grid data for this run — legacy context-suite runs cannot be charted in 3D.</p>';
-    return;
-  }
-  const models = rep.models_detail;
-  const mWrap = $("#g3d-model-wrap"), mSel = $("#g3d-model"), prevM = mSel.value;
-  mWrap.hidden = models.length < 2;
-  mSel.innerHTML = models.map((m) => `<option value="${esc(m.model)}">${esc(m.model)}</option>`).join("");
-  if (prevM && models.some((m) => m.model === prevM)) mSel.value = prevM;
-  const m = models.find((x) => x.model === mSel.value) || models[0];
   const metric = $("#g3d-metric").value;
   const mLabel = (CMP_METRICS.find(([v]) => v === metric) || [, metric])[1];
 
-  const ctxs = [...new Set((m.contexts || []).map((c) => +c.context))].sort((a, b) => a - b);
-  const concs = [...new Set((m.contexts || []).flatMap((c) => (c.levels || []).map((l) => +l.concurrency)))].sort((a, b) => a - b);
-  const cell = new Map(); // "ctx|conc" -> mean metric over batches
-  for (const c of m.contexts || []) for (const l of c.levels || []) {
-    const vals = (l.batches || []).filter((b) => !invalidBatch(b))
-      .map((b) => +b[metric]).filter((v) => !Number.isNaN(v));
-    if (!vals.length) continue;
-    cell.set(+c.context + "|" + +l.concurrency, { y: vals.reduce((a, b) => a + b, 0) / vals.length, n: vals.length });
+  // combine every ticked run that passes the model/engine filters; batches
+  // landing on the same concurrency × context cell average together — the
+  // same combination rule the Compare tab applies to its selection
+  const runs = cmpData.index.filter((r) => g3dSelected.has(r.id) && g3dRunPasses(r) && g3dRunMatches(r));
+  if (!runs.length) {
+    host.innerHTML = '<p class="dim">' + (cmpData.index.length
+      ? "Tick at least one run to chart." : "No stored runs yet.") + "</p>";
+    return;
+  }
+  const usedModel = $("#g3d-model").value;
+  const { cell, ctxs, concs, contrib, firstModel, modelsSeen, gridSeen } =
+    g3dCombine(runs, metric, usedModel, loadRangeBounds(g3dSliders, g3dSliders ? g3dSliders.ctxValues : []));
+  if (!gridSeen) {
+    host.innerHTML = '<p class="dim">No grid data for the selected runs — legacy context-suite runs cannot be charted in 3D.</p>';
+    return;
   }
   if (!cell.size) {
-    host.innerHTML = '<p class="dim">No values for metric ' + esc(mLabel) + " in this run.</p>";
+    host.innerHTML = '<p class="dim">No values for metric ' + esc(mLabel) + " in the selection.</p>";
     return;
   }
   const ys = [...cell.values()].map((p) => p.y);
@@ -1266,10 +1397,17 @@ function g3dRender() {
   }
   svg.push("</svg>");
   host.innerHTML = svg.join("");
-  const run = cmpData.index.find((r) => r.id === $("#g3d-run").value);
+  const nC = contrib.size;
+  const parts = [];
+  if (nC === 1) {
+    const only = cmpData.index.find((r) => r.id === [...contrib][0]);
+    if (only) parts.push(dateOf(only));
+  } else if (nC > 1) parts.push(nC + " runs");
+  if ($("#g3d-engine").value) parts.push("@" + $("#g3d-engine").value);
+  parts.push(usedModel || [...modelsSeen].join(" + ") || firstModel || "—", mLabel);
   const chip = document.createElement("span");
   chip.className = "chip";
-  chip.innerHTML = `<span class="sw" style="background:var(--accent)"></span>${esc((run ? dateOf(run) + " · " : "") + m.model + " · " + mLabel)}`;
+  chip.innerHTML = `<span class="sw" style="background:var(--accent)"></span>${esc(parts.join(" · "))}`;
   legend.appendChild(chip);
   if (colorOn) {
     const grad = document.createElement("span");
@@ -1294,8 +1432,31 @@ function g3dRender() {
   }
 }
 
-for (const id of ["#g3d-run", "#g3d-model", "#g3d-metric", "#g3d-color"])
-  $(id).addEventListener("change", () => { syncMetricDefs(); g3dRender(); });
+for (const id of ["#g3d-model", "#g3d-engine", "#g3d-metric", "#g3d-color"])
+  $(id).addEventListener("change", () => {
+    syncMetricDefs();
+    g3dRenderRuns(); // model/engine filters narrow the run list too
+    g3dRender();
+  });
+for (const id of ["#g3d-warmup", "#g3d-probe-f"])
+  $(id).addEventListener("change", () => { g3dRenderRuns(); g3dRender(); });
+for (const id of ["#g3d-date-from", "#g3d-date-to"])
+  $(id).addEventListener("change", () => {
+    g3dFilter.from = $("#g3d-date-from").value;
+    g3dFilter.to = $("#g3d-date-to").value;
+    g3dRenderRuns(); g3dRender();
+  });
+$("#g3d-date-clear").addEventListener("click", () => {
+  $("#g3d-date-from").value = ""; $("#g3d-date-to").value = "";
+  g3dFilter.from = ""; g3dFilter.to = "";
+  g3dRenderRuns(); g3dRender();
+});
+$("#g3d-all").addEventListener("click", () => {
+  for (const g of cmpGroups())
+    if (g.members.some(g3dRunMatches)) for (const m of g.members) g3dSelected.add(m.id);
+  g3dRenderRuns(); g3dRender();
+});
+$("#g3d-none").addEventListener("click", () => { g3dSelected.clear(); g3dRenderRuns(); g3dRender(); });
 $("#g3d-refresh").addEventListener("click", loadSurface);
 
 // drag on the chart rotates the view around the vertical metric axis
