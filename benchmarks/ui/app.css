@@ -160,6 +160,9 @@ tbody tr.sel td { background: rgba(255, 122, 61, .06); }
 .cmp-toolbar { flex-wrap: wrap; gap: 10px 18px; }
 .metric-def { margin: 0 0 10px; min-height: 15px; }
 .cmp-chart { position: relative; }
+#g3d-chart { cursor: grab; user-select: none; -webkit-user-select: none; }
+#g3d-chart.dragging { cursor: grabbing; }
+#g3d-chart.dragging .chart-tip { display: none; }
 .tl-scroll { overflow-y: auto; max-height: 72vh; }
 .chart-tip { position: absolute; z-index: 5; pointer-events: none; white-space: nowrap;
   background: var(--basalt-800); border: 1px solid var(--line); border-radius: 8px;

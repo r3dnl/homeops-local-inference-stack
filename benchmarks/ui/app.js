@@ -1122,6 +1122,8 @@ function g3dPopulateRuns() {
   if (prev && [...sel.options].some((o) => o.value === prev)) sel.value = prev;
 }
 
+let g3dYaw = 0; // view spin around the vertical metric axis; dragging the chart updates it
+
 function g3dRender() {
   const host = $("#g3d-chart"), legend = $("#g3d-legend");
   host.innerHTML = ""; legend.innerHTML = "";
@@ -1157,9 +1159,18 @@ function g3dRender() {
   const ymax = Math.max(...ys) || 1;
   const ymin = Math.min(...ys);
 
-  // isometric projection: u = concurrency, v = context, w = metric 0..1
+  // isometric projection: u = concurrency, v = context, w = metric 0..1.
+  // g3dYaw spins the floor around its center, i.e. around the vertical metric axis.
   const W = 760, H = 440, ox = W / 2, oy = 150, A = 290, B = 110, C = 140;
-  const P = (u, v, w) => [ox + (u - v) * A, oy + (u + v) * B - w * C];
+  const cyaw = Math.cos(g3dYaw), syaw = Math.sin(g3dYaw);
+  const rot = (u, v) => {
+    const du = u - 0.5, dv = v - 0.5;
+    return [0.5 + du * cyaw - dv * syaw, 0.5 + du * syaw + dv * cyaw];
+  };
+  const P = (u, v, w) => {
+    const [ru, rv] = rot(u, v);
+    return [ox + (ru - rv) * A, oy + (ru + rv) * B - w * C];
+  };
   const pt = (u, v, w) => P(u, v, w).map((n) => n.toFixed(1)).join(",");
   const ui = (x) => (concs.length === 1 ? 0.5 : concs.indexOf(x) / (concs.length - 1));
   const vi = (z) => (ctxs.length === 1 ? 0.5 : ctxs.indexOf(z) / (ctxs.length - 1));
@@ -1188,7 +1199,8 @@ function g3dRender() {
     const [tx, ty] = P(0, 0, g / 4);
     svg.push(`<text x="${(tx - 8).toFixed(1)}" y="${(ty + 4).toFixed(1)}" text-anchor="end" class="tick">${fmt(ymax * g / 4, ymax >= 100 ? 0 : 1)}</text>`);
   }
-  svg.push(`<text x="${(ox + 10).toFixed(1)}" y="${(oy - C + 4).toFixed(1)}" class="tick">${esc(mLabel)}</text>`);
+  const [mtx, mty] = P(0, 0, 1);
+  svg.push(`<text x="${(mtx + 10).toFixed(1)}" y="${(mty + 4).toFixed(1)}" class="tick">${esc(mLabel)}</text>`);
 
   // drop lines: trace each point down to the floor grid
   for (const [k, p] of cell) {
@@ -1236,15 +1248,16 @@ function g3dRender() {
     const [tx, ty] = P(1.14, vi(z), 0);
     svg.push(`<text x="${tx.toFixed(1)}" y="${(ty + 4).toFixed(1)}" text-anchor="middle" class="tick">${fmtCtx(z)}</text>`);
   });
-  const [cx1, cy1] = P(0.5, 1.36, 0), [cx2, cy2] = P(1.36, 0.5, 0);
+  const [cx1, cy1] = P(0.5, 1.3, 0), [cx2, cy2] = P(1.3, 0.5, 0);
   svg.push(`<text x="${cx1.toFixed(1)}" y="${(cy1 + 4).toFixed(1)}" text-anchor="middle" class="tick">concurrency</text>`);
   svg.push(`<text x="${cx2.toFixed(1)}" y="${(cy2 + 4).toFixed(1)}" text-anchor="middle" class="tick">context (tokens)</text>`);
 
-  // points, far to near
+  // points, far to near (depth = screen-y order of the rotated floor)
+  const depth = (u, v) => { const [ru, rv] = rot(u, v); return ru + rv; };
   const pts = [...cell.entries()].map(([k, p]) => {
     const [z, x] = k.split("|").map(Number);
     return { x, z, ...p, u: ui(x), v: vi(z) };
-  }).sort((a, b) => (a.u + a.v) - (b.u + b.v));
+  }).sort((a, b) => depth(a.u, a.v) - depth(b.u, b.v));
   for (const p of pts) {
     const [px, py] = P(p.u, p.v, p.y / ymax);
     const tip = `${fmtCtx(p.z)} ctx × conc ${p.x}: ${fmt(p.y, 2)} (mean of ${p.n} batch${p.n === 1 ? "" : "es"})`;
@@ -1284,6 +1297,23 @@ function g3dRender() {
 for (const id of ["#g3d-run", "#g3d-model", "#g3d-metric", "#g3d-color"])
   $(id).addEventListener("change", () => { syncMetricDefs(); g3dRender(); });
 $("#g3d-refresh").addEventListener("click", loadSurface);
+
+// drag on the chart rotates the view around the vertical metric axis
+const g3dHost = $("#g3d-chart");
+let g3dDrag = null;
+g3dHost.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  g3dDrag = { x: e.clientX, yaw: g3dYaw };
+  g3dHost.setPointerCapture(e.pointerId);
+  g3dHost.classList.add("dragging");
+});
+g3dHost.addEventListener("pointermove", (e) => {
+  if (!g3dDrag) return;
+  g3dYaw = g3dDrag.yaw + (e.clientX - g3dDrag.x) * 0.008;
+  g3dRender();
+});
+for (const ev of ["pointerup", "pointercancel"])
+  g3dHost.addEventListener(ev, () => { g3dDrag = null; g3dHost.classList.remove("dragging"); });
 
 // ---------- timeline: where wall time went (stacked per combo / gantt per request) ----------
 const TL_MEAN = (a) => a.reduce((x, y) => x + y, 0) / (a.length || 1);
