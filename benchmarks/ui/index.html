@@ -107,39 +107,13 @@
       <!-- compare: filter runs, chart metrics -->
       <section class="pane" id="p-compare" role="tabpanel" hidden>
         <div class="cmp-grid">
-          <div class="fieldset cmp-side">
-            <div class="fs-title">Load ranges</div>
-            <div class="field">
-              <label for="cmp-conc">Concurrency <span class="val" id="cmp-conc-val"></span></label>
-              <div id="cmp-conc" class="slider"></div>
-            </div>
-            <div class="field">
-              <label for="cmp-ctx">Contexts <span class="val" id="cmp-ctx-val"></span></label>
-              <div id="cmp-ctx" class="slider"></div>
-            </div>
-            <div class="field row-toggles">
-              <label>Warm-up
-                <select id="cmp-warmup">
-                  <option value="any">any</option>
-                  <option value="on">on</option>
-                  <option value="off">off</option>
-                </select>
-              </label>
-              <label>Cache probe
-                <select id="cmp-probe-f">
-                  <option value="any">any</option>
-                  <option value="yes">with data</option>
-                  <option value="no">without</option>
-                </select>
-              </label>
-            </div>
-          </div>
           <div class="cmp-main">
             <div class="fieldset">
               <div class="fs-title">Runs <span class="u">multi-select · reruns combined into one row</span></div>
               <div class="row cmp-filters">
                 <label>From <input type="date" id="cmp-date-from"></label>
                 <label>To <input type="date" id="cmp-date-to"></label>
+                <button type="button" class="btn ghost sm" id="cmp-date-clear">Clear</button>
                 <span class="grow"></span>
                 <button type="button" class="btn ghost sm" id="cmp-all">All</button>
                 <button type="button" class="btn ghost sm" id="cmp-none">None</button>
@@ -149,6 +123,33 @@
                 <thead><tr><th aria-label="select"></th><th>Date</th><th>State</th><th>Engine</th><th>Model(s)</th><th>Context(s)</th><th>Conc-lvls</th><th>Warm-up</th></tr></thead>
                 <tbody></tbody>
               </table></div>
+            </div>
+            <div class="fieldset cmp-side">
+              <div class="fs-title">Load ranges</div>
+              <div class="field">
+                <label for="cmp-conc">Concurrency <span class="val" id="cmp-conc-val"></span></label>
+                <div id="cmp-conc" class="slider"></div>
+              </div>
+              <div class="field">
+                <label for="cmp-ctx">Contexts <span class="val" id="cmp-ctx-val"></span></label>
+                <div id="cmp-ctx" class="slider"></div>
+              </div>
+              <div class="field row-toggles">
+                <label>Warm-up
+                  <select id="cmp-warmup">
+                    <option value="any">any</option>
+                    <option value="on">on</option>
+                    <option value="off">off</option>
+                  </select>
+                </label>
+                <label>Cache probe
+                  <select id="cmp-probe-f">
+                    <option value="any">any</option>
+                    <option value="yes">with data</option>
+                    <option value="no">without</option>
+                  </select>
+                </label>
+              </div>
             </div>
             <div class="row cmp-toolbar">
               <label>Metric <select id="cmp-metric"></select></label>

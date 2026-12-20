@@ -1081,6 +1081,11 @@ for (const id of ["#cmp-date-from", "#cmp-date-to"])
     cmpFilter.to = $("#cmp-date-to").value;
     cmpRender();
   });
+$("#cmp-date-clear").addEventListener("click", () => {
+  $("#cmp-date-from").value = ""; $("#cmp-date-to").value = "";
+  cmpFilter.from = ""; cmpFilter.to = "";
+  cmpRender();
+});
 $("#cmp-refresh").addEventListener("click", () => loadCompare());
 $("#cmp-all").addEventListener("click", () => {
   for (const g of cmpGroups())
