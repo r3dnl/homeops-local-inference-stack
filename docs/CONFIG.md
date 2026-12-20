@@ -9,14 +9,14 @@ live separately in `benchmarks/.env` (see *Bench keys* below).
 
 | Key | Value on this host (2026-12-19) | Notes |
 |---|---|---|
-| `COMPOSE_PROFILES` | `basalt` | engine selection; `./switch.sh basalt/ninfer/infernix` flips it, tears down, brings up, smoke tests |
+| `COMPOSE_PROFILES` | `basalt` | engine selection; `./switch.sh basalt/polystrata` flips it, tears down, brings up, smoke tests |
 | `BASALT_MODELS` | `"qwen4-35b-a3b qwen3.8-27b qwen3.8-flash-next inkling-2-mini mistral5 muse-glimmer-1.5"` | space-separated pack aliases; `setup.sh` downloads the selection and generates `basalt_config.json`. Empty = skip basalt. Available ids + sizes/behavior: `.env.example` (qwen3.8-27b 19.7 GiB · qwen4-35b-a3b 32 GiB + ngram · inkling-2-mini 18.3 GiB · qwen3.6-35b-a3b 21.1 GiB · gemma-4-26b-a4b 17.2 GiB · qwen3.8-flash-next 122.6 GiB, experts tier to RAM+SSD · hy4-flash 139.7 GiB · mistral5 55.2 GiB, locally converted, needs a v0.9.0+ engine checkout, pinned: v0.10.0 · muse-glimmer-1.5 17.98 GiB, dense NVFP4 + vision + DFlash 2 drafter, native since v0.10.0) |
-| `MODEL_DIR` | `/mnt/zdata/ai-models/stack` | model files for every engine: packs, `.ninfer` artifacts, tokenizer dir |
+| `MODEL_DIR` | `/mnt/zdata/ai-models/stack` | model files: `.basalt` packs, tokenizer dir |
 | `BASALT_DATA_DIR` | `/mnt/zdata/ai-models/stack-runtime` (added to `.env` 12-19) | basalt's writable engine dir; unset falls back to repo-local `./basalt` (74G of cache on the replicated home) |
 | `BASALT_BUILD_DIR` | `/home/vincent/repos/basalt` | build context for the basalt runtime image; unset falls back to a sibling `../basalt` that does not exist here. Checkout is `v0.10.0` — mistral5 ships natively since v0.9.0 (PR #3023's `m5n` branch closed unmerged); `.env` lines stay bare — compose folds an inline `#` note into the value — so the pin lives in this table; keep the checkout on it |
-| `NINFER_API_KEY` | *(empty)* | bearer / `x-api-key` for the OpenAI-compatible API; empty = no auth — LAN only |
+| `NINFER_API_KEY` | *(empty)* | bearer / `x-api-key` for the OpenAI-compatible API (historical key name — basalt reads it); empty = no auth — LAN only |
 | `SERVED_MODEL_NAME` | `qwen4-35b-a3b` | client-facing default model name; with basalt the request's `model` field picks the pack, so this only seeds startup |
-| `NINFER_HOST_PORT` | `8020` | host port for the engine API; container side is fixed (8080). Every engine publishes 8020 so clients don't notice a switch |
+| `NINFER_HOST_PORT` | `8020` | host port for the engine API; container side is fixed (8080). Polystrata answers 8020 too, so clients don't notice a switch |
 | `MODEL_REPO` | `gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090` | tokenizer source for the bench suite's token-accurate padding — **read by setup.sh only** (line 36; its default is the identical value), never by the engine or the bench containers; safe to remove from `.env` |
 | `MODEL_SUBDIR` | `qwen3.8-27b-nvfp4` | tokenizer dir under `${MODEL_DIR}` (setup.sh downloads it). **Must stay in the root `.env`:** docker-compose.yml (lines 315, 370) interpolates `${MODEL_SUBDIR}` for the bench-container mounts, and compose reads interpolation from the project-directory `.env` — `benchmarks/.env` (env_file) only feeds container environments. The inline compose default is the identical value |
 | `MODEL_REVISION` | *(unset)* | pins the tokenizer to a known-good HF revision (setup.sh default); empty = track latest |
@@ -24,25 +24,8 @@ live separately in `benchmarks/.env` (see *Bench keys* below).
 | `BENCH_HOST_PORT` | `8040` | bench GUI + control API (all interfaces); GUI served by the bench-ui nginx service |
 | `BENCH_TIMEOUT_S` | *(removed from the root `.env` 12-19 — was a dead key)* | the bench reads it from `benchmarks/.env` (default 600); the root `.env` feeds engines/orchestration only |
 
-### Dormant engines (only needed after `./switch.sh`)
+### Other modes (only needed after `./switch.sh`)
 
-Keep commented for basalt-only use; `switch.sh` keeps them launchable for the
-C=8 aggregate A/B without these keys:
-
-- **NInfer** (`COMPOSE_PROFILES=ninfer`): `NINFER_MAX_CONTEXT=262144`,
-  `NINFER_MAX_CONCURRENCY=8`, `NINFER_KV_DTYPE=fp8`, `NINFER_DRAFT_TOKENS=3`
-  (shipped dedicated-card max-performance profile), `NINFER_BUILD_DIR`,
-  `NINFER_ARTIFACT=qwen3_8_27b_nvfp4.ninfer`, `NINFER_REVISION` (pinned to a
-  known-good `neroued/Qwen3.8-27B-nvfp4-NInfer` revision).
-- **Infernix** (`COMPOSE_PROFILES=infernix`): `INFERNIX_BUILD_DIR`,
-  `INFERX_MODELS_DIR=/mnt/zdata/ai-models/infernix`,
-  `INFERX_NGRAM_DIR=/mnt/zdata/ai-models/ngram` (the n-gram dir must exist
-  even when empty — a missing mountpoint dir fails the container),
-  `INFERX_ARTIFACT` / `INFERX_NGRAM_VOLUME` / `INFERX_MODEL_ID` /
-  `INFERX_MAX_CONTEXT` / `INFERX_KV_CAPACITY` / `INFERX_MAX_CONCURRENCY` /
-  `INFERX_KV_DTYPE` / `INFERX_RAM_HEADROOM_MIB` (shipped defaults:
-  Flash-Next, full 262144 context, C=8, int8 KV, MTP drafting). Model is a
-  one-time manual download, not fetched by setup.sh.
 - **PolyStrata** (`./switch.sh polystrata`): `POLYSTRATA_DIR` (unset =
   `$HOME/repos/PolyStrata`), `POLY_ARC_GIB=76` (ARC budget while PolyStrata
   owns the box; the compose engines reset it back).

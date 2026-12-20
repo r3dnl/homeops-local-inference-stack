@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
 # switch.sh — switch the engine serving the OpenAI-compatible endpoint on
-# host port 8020: `ninfer` (Qwen3.8-27B NVFP4, default), `infernix`
-# (Qwen3.8-Flash-Next, a 125B MoE served from system RAM + SSD overflow),
-# `basalt` (the Basalt router — one server over several .basalt packs:
-# Qwen3.8-27B / Qwen4-35B-A3B / Inkling-2-Mini / ...; the request's model
-# field picks the model, one model in VRAM at a time; packs + config
-# prepared by setup.sh, see .env.example), or hand the box over to
+# host port 8020: `basalt` (the Basalt router — one server over several
+# .basalt packs: Qwen3.8-27B / Qwen4-35B-A3B / Inkling-2-Mini / ...; the
+# request's model field picks the model, one model in VRAM at a time; packs
+# + config prepared by setup.sh, see .env.example), or hand the box over to
 # PolyStrata (github.com/VecSzn/PolyStrata).
 #
-# Usage: ./switch.sh {ninfer|infernix|basalt|polystrata [model]}
+# Usage: ./switch.sh {basalt|polystrata [model]}
 #
 # polystrata is not a compose service: it tears the compose stack down,
 # raises the ZFS ARC (PolyStrata streams its GGUF experts through the ARC
@@ -21,14 +19,14 @@
 # no switch.sh; its server answers on the same port 8020 and, without an
 # api_key in strata-*.json, is open to anything that can reach it - put a
 # gateway in front before exposing it. Coming back is a normal engine
-# switch (./switch.sh ninfer): the PolyStrata server is torn down and the
+# switch (./switch.sh basalt): the PolyStrata server is torn down and the
 # ARC reset automatically.
 #
 # Steps:
 #   1. `docker compose down --remove-orphans` — stop the current stack.
 #   2. Set COMPOSE_PROFILES in .env to the selected engine — compose starts
 #      only the services of that profile (the engine + the bench service and
-#      its GUI frontend on 8040 on the ninfer profile). .env is the single
+#      its GUI frontend on 8040 on the basalt profile). .env is the single
 #      source of truth, so plain `docker compose` commands work from here on.
 #   3. Remove containers `down` left behind: compose's `down` skips services
 #      whose profile just went inactive, so the previous engine would
@@ -37,20 +35,18 @@
 #      a *different* project (e.g. an older repo checkout), by host port:
 #      anything still publishing the engine port is stopped and removed.
 #   4. `docker compose up -d` — with `--build` only when the selected
-#      engine's image was never built (a first build is slow: NInfer and
-#      Infernix compile their C++/CUDA engines). Rebuild the current sibling
-#      checkout state deliberately with `docker compose up -d --build`.
-#   5. Poll http://localhost:<port>/v1/models until it answers (both engines
-#      publish host port 8020 by default; an infernix first boot reads the
-#      ~130 GB Flash-Next model + runs the RAM ledger and expert-cache
-#      warmup, so it gets a longer wait window).
+#      engine's image was never built (a first build compiles the C++/CUDA
+#      engine, which is slow). Rebuild the current sibling checkout state
+#      deliberately with `docker compose up -d --build`.
+#   5. Poll http://localhost:<port>/v1/models until it answers (the engine
+#      publishes host port 8020 by default).
 set -euo pipefail
 
 ENGINE="${1:-}"
 case "${ENGINE}" in
-  ninfer | infernix | basalt | polystrata) ;;
+  basalt | polystrata) ;;
   *)
-    echo "usage: $(basename "$0") {ninfer|infernix|basalt|polystrata [model]}" >&2
+    echo "usage: $(basename "$0") {basalt|polystrata [model]}" >&2
     exit 2
     ;;
 esac
@@ -117,7 +113,7 @@ docker compose down --remove-orphans
 if grep -q '^COMPOSE_PROFILES=' "${ENV_FILE}"; then
   sed -i "s/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=${ENGINE}/" "${ENV_FILE}"
 else
-  printf '\n# Engine selection (see switch.sh): ninfer, infernix, basalt or polystrata\nCOMPOSE_PROFILES=%s\n' "${ENGINE}" >> "${ENV_FILE}"
+  printf '\n# Engine selection (see switch.sh): basalt or polystrata\nCOMPOSE_PROFILES=%s\n' "${ENGINE}" >> "${ENV_FILE}"
 fi
 echo "==> .env: COMPOSE_PROFILES=${ENGINE}"
 
@@ -164,13 +160,13 @@ if [ "${ENGINE}" = "polystrata" ]; then
   fi
   echo "==> $(basename "${RUN_SH}") - leave this terminal attached: closing it stops the model"
   echo "    switch installed models: python3 ${POLY_REPO}/polystrata.py --model <name>  |  web: http://127.0.0.1:${POLY_PORT}"
-  echo "    back to the compose engines:  ./switch.sh ninfer   (from another terminal)"
+  echo "    back to the compose engine:  ./switch.sh basalt   (from another terminal)"
   exec bash "${RUN_SH}"
 fi
 
 # 4. Bring the stack up on the selected engine.
 # The engine image name is the compose project name + the service name of
-# the active profile (ninfer / infernix).
+# the active profile (basalt).
 IMAGE="${PROJECT_NAME}-${ENGINE}:latest"
 if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
   echo "==> docker compose up -d (image ${IMAGE} present — no rebuild)"
@@ -180,19 +176,17 @@ else
   docker compose up -d --build
 fi
 
-# 5. Smoke test: poll /v1/models on the engine's host port. Both engines
-# publish NINFER_HOST_PORT and take the same NINFER_API_KEY.
+# 5. Smoke test: poll /v1/models on the engine's host port. The engine
+# publishes NINFER_HOST_PORT and takes NINFER_API_KEY (historical key name —
+# basalt reads it too).
 API_KEY="$(get_env NINFER_API_KEY)"
 URL="http://localhost:${HOST_PORT}/v1/models"
 AUTH_ARGS=()
 [ -n "${API_KEY}" ] && AUTH_ARGS=(-H "Authorization: Bearer ${API_KEY}")
 
-# infernix first boot reads the ~130 GB Flash-Next model + runs the RAM
-# ledger and expert-cache warmup, so it gets a longer window than ninfer.
 POLL_MIN=20
-case "${ENGINE}" in infernix) POLL_MIN=40 ;; esac
 
-echo "==> waiting for ${ENGINE} to answer ${URL} (a first-boot image build is also slow; infernix first boot reads the ~130 GB model)..."
+echo "==> waiting for ${ENGINE} to answer ${URL} (a first-boot image build is also slow)..."
 READY=0
 for i in $(seq 1 $((POLL_MIN * 12))); do   # 12 polls/min (5 s each) -> POLL_MIN minutes
   if curl -fsS ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "${URL}" >/dev/null 2>&1; then

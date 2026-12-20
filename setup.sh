@@ -1,13 +1,10 @@
 #!/usr/bin/env bash
-# setup.sh — download the model assets into ./models/. What it fetches
-# depends on COMPOSE_PROFILES (read from .env): the tokenizer files are
-# always downloaded (the bench suite needs ./models/<subdir>/tokenizer.json
-# for token-accurate padding); the ~17 GB NInfer .ninfer artifact is fetched
-# ONLY for the ninfer profile; and when BASALT_MODELS is set (see
-# .env.example), the selected .basalt packs are downloaded and
-# basalt/basalt_config.json is (re)generated for the router service. The
-# Flash-Next (infernix) model is a separate one-time manual download, never
-# fetched here.
+# setup.sh — download the model assets into ./models/. What it fetches:
+# the tokenizer files are always downloaded (the bench suite needs
+# ./models/<subdir>/tokenizer.json for token-accurate padding); and when
+# BASALT_MODELS is set (see .env.example), the selected .basalt packs are
+# downloaded and basalt/basalt_config.json is (re)generated for the router
+# service.
 set -euo pipefail
 
 # Requirements: Docker + the NVIDIA Container Toolkit
@@ -31,25 +28,16 @@ BASALT_DATA_DIR="${BASALT_DATA_DIR:-${ROOT_DIR}/basalt}"  # basalt engine dir: g
 # Tokenizer source (Apache-2.0, RTX 5090 NVFP4 export of Qwen/Qwen3.8-27B):
 #   https://huggingface.co/gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090
 # The bench suite needs ./models/<subdir>/tokenizer.json for token-accurate
-# padding. (The NInfer engine reads its own tokenizer and chat template from
-# the .ninfer artifact.)
+# padding.
 MODEL_REPO="${MODEL_REPO:-gittensor-model-hub/Qwen3.8-27B-NVFP4-RTX5090}"
 MODEL_SUBDIR="${MODEL_SUBDIR:-qwen3.8-27b-nvfp4}"
 # Tokenizer revision (known-good state, 2026-08-22) — pinned so a re-run
 # always fetches exactly what was tested. Override via .env; set
 # MODEL_REVISION= (empty) to always track the latest tokenizer files.
 MODEL_REVISION="${MODEL_REVISION:-0cc27958cefbbe231782ec8511de8c4eb5233348}"
-# NInfer engine artifact (v3 .ninfer, single ~17 GB file: weights, config,
-# bindings, tokenizer, chat template, MTP companion weights). Pinned to a
-# known-good revision so a re-run fetches exactly what was tested
-# (2026-09-29). Override via .env; set NINFER_REVISION= (empty) to always
-# track the latest artifact instead.
-NINFER_ARTIFACT_REPO="${NINFER_ARTIFACT_REPO:-neroued/Qwen3.8-27B-nvfp4-NInfer}"
-NINFER_ARTIFACT="${NINFER_ARTIFACT:-qwen3_8_27b_nvfp4.ninfer}"
-NINFER_REVISION="${NINFER_REVISION:-a107ba1b5b0609d9ca90d5ed61439f5f5cc7d64d}"
 # Basalt (router engine, COMPOSE_PROFILES=basalt): BASALT_MODELS is a
 # space-separated id list (menu + sizes in .env.example). Empty/unset =
-# basalt untouched (the ninfer-only default; switch.sh then fails fast).
+# basalt untouched (switch.sh then fails fast).
 # Packs track the LATEST HF revision — hf download skips files already
 # present, so re-runs are cheap. No pin (no per-repo revision key per
 # pack); for a pinned re-run record `sha256sum models/*.basalt`.
@@ -174,28 +162,6 @@ HF_XET_HIGH_PERFORMANCE=1 hf download \
   ${REV_ARGS[@]+"${REV_ARGS[@]}"} \
   --local-dir "${MODEL_DIR}/${MODEL_SUBDIR}"
 
-NINFER_REV_ARGS=()
-[ -n "${NINFER_REVISION}" ] && NINFER_REV_ARGS+=(--revision "${NINFER_REVISION}")
-# Only the ninfer engine loads the .ninfer artifact. The basalt router reads
-# .basalt packs, infernix reads .infernix + .ngram, polystrata is its own
-# thing — skip the ~17 GB download for those. No COMPOSE_PROFILES (fresh
-# clone, no .env) falls back to the repo's historic default: fetch it.
-case "${COMPOSE_PROFILES:-ninfer}" in
-  ninfer)
-    echo "About to download the NInfer artifact (~17 GB) ${NINFER_ARTIFACT}${NINFER_REVISION:+ @ ${NINFER_REVISION}}:"
-    echo "hf download ${NINFER_ARTIFACT_REPO} ${NINFER_ARTIFACT} ${NINFER_REV_ARGS[@]+${NINFER_REV_ARGS[@]}} --local-dir ${MODEL_DIR}"
-
-    HF_XET_HIGH_PERFORMANCE=1 hf download \
-      "${NINFER_ARTIFACT_REPO}" \
-      "${NINFER_ARTIFACT}" \
-      ${NINFER_REV_ARGS[@]+"${NINFER_REV_ARGS[@]}"} \
-      --local-dir "${MODEL_DIR}"
-    ;;
-  *)
-    echo "Skipping the NInfer artifact download (COMPOSE_PROFILES=${COMPOSE_PROFILES}; that engine does not read .ninfer)."
-    ;;
-esac
-
 # --- Basalt packs + router config (only when BASALT_MODELS is set) ---
 if [ -n "${BASALT_MODELS}" ]; then
   ENTRIES=()
@@ -208,9 +174,8 @@ if [ -n "${BASALT_MODELS}" ]; then
     set -- ${spec}
     brepo="$1"; bpack="$2"; bal="$3"; bkv="$4"; bflags=" ${*:5} "  # fields 5+ = flag set
     # ngram-table packs go under ${MODEL_DIR}/ngram: that dir wants its own 8K
-    # dataset (recordsize=8K compression=off primarycache=metadata — same
-    # recipe as the infernix ngram volume; commands in the env template's
-    # Storage placement section).
+    # dataset (recordsize=8K compression=off primarycache=metadata — commands
+    # in the env template's Storage placement section).
     # On the 128K/lz4 dataset underneath, every 4 KiB table read drags a
     # full 128 KiB block off disk and lz4-decompresses it (~32x read
     # amplification at decode-critical latency). Everything else —
@@ -265,8 +230,7 @@ if [ -n "${BASALT_MODELS}" ]; then
   # refuses would stop the server — the reason kv stays per entry and
   # max-running lives in the per-model extras above). max-context 262144
   # = the baseline profile, entries override it upward; ram-reserve-mib
-  # 8192 keeps the desktop-host reserve (the infernix lesson — do not
-  # cut); vision dynamic = image/video on the packs that ship a vision
+  # 8192 keeps the desktop-host reserve — do not cut; vision dynamic = image/video on the packs that ship a vision
   # encoder, left out for the others by the router itself.
   {
     printf '{\n  "version": 2,\n'
