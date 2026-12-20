@@ -84,6 +84,7 @@ from pathlib import Path
 
 from context_bench import (
     APP_ROOT,
+    INSTRUCTION,
     MAX_MODEL_LEN,
     REPO_ROOT,
     calibrate_char_padder,
@@ -91,23 +92,19 @@ from context_bench import (
     discover_models,
     fetch_models,
     gpu_snapshot,
-    http_stream_request,
     load_env_file,
     make_padder,
+    run_once,
 )
 
 DEFAULT_LEVELS = [1, 2, 4, 8, 16]
 DEFAULT_CONTEXTS = [8192, 32768, 65536, 131072]
-# Long controlled completion (READY x 250 ~ 250 tokens): with the default
-# 256-token budget the model runs to the full budget, so the decode phase is
-# long enough to measure sustained aggregate decode rather than a short tail
-# after the prefill. Both suites share this instruction so the reported
-# decode rates are comparable.
-DEFAULT_INSTRUCTION = (
-    "\n\nYou have now read a long passage of padding text. "
-    "Do not summarize it. Reply with the word READY repeated exactly 250 times, "
-    "separated by single spaces, and output nothing else."
-)
+# One source in context_bench: both suites share the instruction so the
+# reported decode rates are comparable. Long controlled completion
+# (READY x 250 ~ 250 tokens) fills the default 256-token budget, keeping
+# the decode phase long enough to measure sustained aggregate decode at
+# high concurrency.
+DEFAULT_INSTRUCTION = INSTRUCTION
 DEFAULT_MAX_TOKENS = 256
 # Fallback KV pool for engines that report no elastic ceiling: ~265K tokens
 # at --gpu-memory-utilization 0.95 (see README). basalt reports its ceiling
@@ -162,80 +159,6 @@ def percentile(vals: list, p: float) -> float:
     return vals[lo] + (vals[hi] - vals[lo]) * (k - lo)
 
 
-def time_one(base_url, headers, model, padder, context, max_tokens, seed,
-             timeout_s, thinking_off) -> dict:
-    """Run one streaming chat completion, return per-request metrics.
-
-    Same measurement scheme as context_bench.run_once (TTFT/E2E from SSE
-    content-chunk timestamps, token counts from the final usage event).
-    Both suites share the same long DEFAULT_INSTRUCTION, so the decode
-    phase stays long enough to measure sustained aggregate decode at high
-    concurrency.
-    """
-    payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "user",
-                "content": f"[bench seed {seed}] {padder(context, seed)}"
-                + DEFAULT_INSTRUCTION,
-            }
-        ],
-        "max_tokens": max_tokens,
-        "temperature": 0,
-        "stream": True,
-        "stream_options": {"include_usage": True},
-    }
-    if thinking_off:
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
-
-    content_ts = []
-    last_data = None
-    usage = {}
-    for data, now in http_stream_request(base_url, headers, payload, timeout_s):
-        parsed = json.loads(data)
-        last_data = parsed
-        if "usage" in parsed and parsed["usage"]:
-            usage = parsed["usage"]
-        choice = (parsed.get("choices") or [{}])[0]
-        delta = choice.get("delta") or {}
-        piece = delta.get("content") or delta.get("reasoning_content")
-        if piece:
-            content_ts.append(now)  # first element == TTFT (relative to t0)
-
-    if last_data is None:
-        raise RuntimeError("no SSE data received")
-    if not content_ts and not usage:
-        # The engine answered 200 but streamed nothing measurable (e.g. the
-        # model never finished loading). That is a failed request, not a
-        # zero-token "success" — raise so the batch counts it as failed.
-        raise RuntimeError("empty SSE stream (no content, no usage): "
-                           + json.dumps(last_data)[:200])
-    if usage:
-        prompt_tokens = usage.get("prompt_tokens", 0)
-        completion_tokens = usage.get("completion_tokens", 0)
-    else:
-        prompt_tokens = -1  # mark for a note in the report
-        completion_tokens = len(content_ts)
-
-    ttft = content_ts[0] if content_ts else 0.0
-    e2e = content_ts[-1] if content_ts else ttft
-    n_tok = max(completion_tokens, len(content_ts), 1)
-    decode_tps = 0.0
-    if e2e - ttft > 1e-6 and n_tok > 1:
-        decode_tps = (n_tok - 1) / (e2e - ttft)
-    prefill_tps = (prompt_tokens / ttft) if ttft > 1e-6 and prompt_tokens > 0 else 0.0
-    return {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "ttft_s": ttft,
-        "prefill_tps": prefill_tps,
-        "decode_tps": decode_tps,
-        "e2e_s": e2e,
-        "e2e_tps": ((max(prompt_tokens, 0) + n_tok) / e2e) if e2e > 1e-6 else 0.0,
-    }
-
-
 def fire_batch(base_url, headers, model, padder, context, max_tokens, seed_base,
                timeout_s, thinking_off, concurrency) -> tuple:
     """Fire `concurrency` requests at once. Returns (results, wall_s,
@@ -259,8 +182,8 @@ def fire_batch(base_url, headers, model, padder, context, max_tokens, seed_base,
         seed = seed_base + seed_shift + i
         started = time.perf_counter()
         try:
-            m = time_one(base_url, headers, model, padder, context, max_tokens,
-                         seed, timeout_s, state["thinking"])
+            m = run_once(base_url, headers, model, padder, context, seed,
+                         max_tokens, timeout_s, state["thinking"])
             m["seed"] = seed
             m["error"] = ""
         except Exception as exc:  # noqa: BLE001 - per-request, recorded not raised
@@ -372,7 +295,7 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
         # (mistral5 packs ~5.6: a "512K" run really prefills ~380K tokens).
         padder, context_note = calibrate_char_padder(
             padder,
-            lambda p, n, s: time_one(base_url, headers, model, p, n, 1, s,
+            lambda p, n, s: run_once(base_url, headers, model, p, n, s, 1,
                                      timeout_s, False)["prompt_tokens"],
             len(DEFAULT_INSTRUCTION), seed=seed_base)
 
@@ -393,8 +316,8 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
         print("kv pool  : loading the model for the capacity probe ...",
               flush=True)
         try:
-            time_one(base_url, headers, model, padder, 64, 1,
-                     seed_base + 7_500_000, timeout_s, False)
+            run_once(base_url, headers, model, padder, 64,
+                     seed_base + 7_500_000, 1, timeout_s, False)
             ceiling, slots, window = engine_kv_capacity(base_url, headers,
                                                         timeout_s)
         except Exception as exc:  # noqa: BLE001 - a failed probe never sinks a run
@@ -516,11 +439,11 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
                     # the batch seeds (ci*10M + li*100K + b*1000).
                     probe_seed = seed_base + ci * 10_000_000 + 5_000_000
                     try:
-                        cold = time_one(base_url, headers, model, padder, ctx,
-                                        max_tokens, probe_seed, timeout_s,
+                        cold = run_once(base_url, headers, model, padder, ctx,
+                                        probe_seed, max_tokens, timeout_s,
                                         thinking_off)
-                        hit = time_one(base_url, headers, model, padder, ctx,
-                                       max_tokens, probe_seed, timeout_s,
+                        hit = run_once(base_url, headers, model, padder, ctx,
+                                       probe_seed, max_tokens, timeout_s,
                                        thinking_off)
                         speedup = (round(cold["ttft_s"] / hit["ttft_s"], 2)
                                    if hit["ttft_s"] > 1e-6 else None)
@@ -739,8 +662,8 @@ def fix_report(path: str, cfg) -> int:
                 # measure the context sizes they claim to
                 p, _ = calibrate_char_padder(
                     p,
-                    lambda pp, n, s: time_one(base_url, headers, model, pp, n,
-                                              1, s, timeout_s, False)["prompt_tokens"],
+                    lambda pp, n, s: run_once(base_url, headers, model, pp, n,
+                                              s, 1, timeout_s, False)["prompt_tokens"],
                     len(DEFAULT_INSTRUCTION))
             padders[model] = p
             thinking[model] = True
@@ -758,8 +681,8 @@ def fix_report(path: str, cfg) -> int:
               flush=True)
         started = time.perf_counter()
         try:
-            m = time_one(base_url, headers, model, padder, r["context"],
-                         max_tokens, r["seed"], timeout_s, thinking[model])
+            m = run_once(base_url, headers, model, padder, r["context"],
+                         r["seed"], max_tokens, timeout_s, thinking[model])
             m["error"] = ""
         except Exception as exc:  # noqa: BLE001 - per-request, recorded not raised
             m = {"error": str(exc) or exc.__class__.__name__}

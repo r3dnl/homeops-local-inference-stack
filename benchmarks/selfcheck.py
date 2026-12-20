@@ -2,9 +2,10 @@
 """Assert-based selfcheck for the garbage-record fixes — no test framework.
 
 Covers:
-  1. time_one raises on an empty SSE stream (200 with no content, no usage)
-     instead of recording a zero-token "success", and still records a
-     usage-less stream that produced content chunks.
+  1. run_once (the single sender both suites use) raises on an empty SSE
+     stream (200 with no content, no usage) instead of recording a
+     zero-token "success", and still records a usage-less stream that
+     produced content chunks.
   2. parallel_bench.is_invalid_record picks errors + legacy zero-token
      garbage, never real records.
   3. server.py's mirrored is_invalid_record agrees (extracted via ast —
@@ -28,6 +29,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import context_bench as cb
 import parallel_bench as pb  # stdlib-only deps (context_bench lazy-loads httpx)
 
 
@@ -35,34 +37,34 @@ def _padder(n, seed):
     return "p" * n
 
 
-def test_time_one_empty_stream():
+def test_run_once_empty_stream():
     def fake_stream(*args, **kwargs):
         # engine answered 200 but only streamed a role delta, then closed
         yield ('{"choices":[{"delta":{"role":"assistant"}}]}', 0.5)
 
-    orig = pb.http_stream_request
-    pb.http_stream_request = fake_stream
+    orig = cb.http_stream_request
+    cb.http_stream_request = fake_stream
     try:
-        pb.time_one("http://x", {}, "m", _padder, 1024, 64, 0, 30.0, False)
+        pb.run_once("http://x", {}, "m", _padder, 1024, 0, 64, 30.0, False)
     except RuntimeError as e:
         assert "empty SSE stream" in str(e), e
     else:
-        raise AssertionError("time_one accepted an empty SSE stream")
+        raise AssertionError("run_once accepted an empty SSE stream")
     finally:
-        pb.http_stream_request = orig
+        cb.http_stream_request = orig
 
 
-def test_time_one_content_without_usage():
+def test_run_once_content_without_usage():
     def fake_stream(*args, **kwargs):
         yield ('{"choices":[{"delta":{"content":"he"}}]}', 1.0)
         yield ('{"choices":[{"delta":{"content":"llo"}}]}', 1.2)
 
-    orig = pb.http_stream_request
-    pb.http_stream_request = fake_stream
+    orig = cb.http_stream_request
+    cb.http_stream_request = fake_stream
     try:
-        m = pb.time_one("http://x", {}, "m", _padder, 1024, 64, 0, 30.0, False)
+        m = pb.run_once("http://x", {}, "m", _padder, 1024, 0, 64, 30.0, False)
     finally:
-        pb.http_stream_request = orig
+        cb.http_stream_request = orig
     assert m["completion_tokens"] == 2, m
     assert m["prompt_tokens"] == -1, m
     assert m["ttft_s"] > 0, m
@@ -258,15 +260,15 @@ def test_compute_open_missing():
 
 
 if __name__ == "__main__":
-    test_time_one_empty_stream()
-    test_time_one_content_without_usage()
+    test_run_once_empty_stream()
+    test_run_once_content_without_usage()
     test_invalid_record_predicate()
     test_server_predicate_agrees()
     test_record_key()
     test_compute_open()
     test_fix_slot_math()
     test_compute_open_missing()
-    print("selfcheck OK: empty-stream raise, usage-less fallback, "
+    print("selfcheck OK: shared run_once empty-stream raise, usage-less fallback, "
           "is_invalid_record (parallel_bench + server.py mirror), "
           "rerun lineage (record_key/compute_open), "
           "fix slots (batch_measured/fix_slots + server mirrors, "

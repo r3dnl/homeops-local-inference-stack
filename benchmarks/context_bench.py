@@ -349,6 +349,10 @@ def http_stream_request(base_url: str, headers: dict, payload: dict, timeout_s: 
 def run_once(base_url: str, headers: dict, model: str, padder, target_tokens: int,
              seed: int, max_tokens: int, timeout_s: float,
              use_thinking_off: bool = True) -> dict:
+    """The single streaming sender both suites use: one chat completion,
+    per-request metrics (TTFT/E2E from SSE content-chunk timestamps, token
+    counts from the final usage event, ITL median for the serial report).
+    Raises RuntimeError on an empty SSE stream or non-2xx HTTP."""
     payload = {
         "model": model,
         "messages": [
@@ -382,6 +386,12 @@ def run_once(base_url: str, headers: dict, model: str, padder, target_tokens: in
 
     if last_data is None:
         raise RuntimeError("no SSE data received")
+    if not content_ts and not usage:
+        # The engine answered 200 but streamed nothing measurable (e.g. the
+        # model never finished loading). That is a failed request, not a
+        # zero-token "success" — raise so the caller counts it as failed.
+        raise RuntimeError("empty SSE stream (no content, no usage): "
+                           + json.dumps(last_data)[:200])
     if usage:
         prompt_tokens = usage.get("prompt_tokens", 0)
         completion_tokens = usage.get("completion_tokens", 0)
