@@ -86,6 +86,7 @@ from context_bench import (
     APP_ROOT,
     MAX_MODEL_LEN,
     REPO_ROOT,
+    calibrate_char_padder,
     detect_tokenizer,
     discover_models,
     fetch_models,
@@ -108,28 +109,40 @@ DEFAULT_INSTRUCTION = (
     "separated by single spaces, and output nothing else."
 )
 DEFAULT_MAX_TOKENS = 256
-# Fallback KV pool for engines that don't report their own: ~265K tokens at
-# --gpu-memory-utilization 0.95 (see README). basalt reports its elastic
-# ceiling at /v1/status (context.elastic_kv_ceiling) and main() picks it up;
-# BENCH_KV_POOL_TOKENS overrides everything.
+# Fallback KV pool for engines that report no elastic ceiling: ~265K tokens
+# at --gpu-memory-utilization 0.95 (see README). basalt reports its ceiling
+# at /v1/status (context.elastic_kv_ceiling) for whichever model is loaded,
+# so sweep_model() probes it per model after force-loading that model;
+# BENCH_KV_POOL_TOKENS overrides the probe entirely.
 KV_POOL_TOKENS_APPROX = int(os.environ.get("BENCH_KV_POOL_TOKENS", 0)) or 265000
 
 
-def engine_kv_ceiling(base_url: str, headers: dict, timeout_s: float) -> int | None:
-    """Total-token elastic KV ceiling when the engine reports one
-    (basalt: GET /v1/status -> context.elastic_kv_ceiling). None otherwise.
+def engine_kv_capacity(base_url: str, headers: dict,
+                       timeout_s: float) -> tuple:
+    """(elastic KV ceiling, serving slots, per-session window) from
+    GET /v1/status; a signal the engine doesn't report comes back None.
+
+    basalt reports context.elastic_kv_ceiling for elastic-KV models (one
+    shared token pool for all sessions) and concurrency.serving +
+    context.max_positions for fixed-slot models (slots x window tokens).
+    Raises on fetch failure so the caller's probe can fall back loudly.
     """
     import urllib.error
     import urllib.request
     req = urllib.request.Request(base_url.rstrip("/") + "/v1/status",
                                  headers=headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=min(timeout_s, 15.0)) as resp:
-            data = json.loads(resp.read().decode(errors="replace"))
-    except Exception:
-        return None
-    n = (data.get("context") or {}).get("elastic_kv_ceiling")
-    return int(n) if n else None
+    with urllib.request.urlopen(req, timeout=min(timeout_s, 15.0)) as resp:
+        data = json.loads(resp.read().decode(errors="replace"))
+    ctx = data.get("context") or {}
+    conc = data.get("concurrency") or {}
+
+    def _int(v):
+        try:
+            return int(v) if v else None
+        except (TypeError, ValueError):
+            return None
+    return (_int(ctx.get("elastic_kv_ceiling")), _int(conc.get("serving")),
+            _int(ctx.get("max_positions") or ctx.get("native")))
 # Seed offset for the 400 retry pass, so a retry never reuses the exact
 # prefix its failed attempt may have parked in the prefix cache.
 RETRY_SEED_OFFSET = 5000
@@ -332,14 +345,19 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
     """Run the whole context x level sweep against one model.
 
     Returns (per-context plan+combos, raw request records, thinking-flag,
-    cache-probe records).
+    cache-probe records, KV pool used, serving-slot cap or None).
     Contexts are clamped to this model's own max_model_len (from
     /v1/models when discovered, else the MAX_MODEL_LEN constant) and the
     padder is re-detected per model, like context_bench.sweep_model.
     """
     model = model_rec["id"]
     max_len = model_rec.get("max_model_len") or MAX_MODEL_LEN
-    ceiling = max_len - max_tokens - safety
+    # Padding drifts: a foreign tokenizer re-encodes ~0.5% longer than the
+    # pad intended (the engine re-tokenizes with the model's own vocabulary).
+    # Keep ~1% of the window unclamped so the largest level never 400s on
+    # "prompt + max tokens exceeds the context window".
+    headroom = max(safety, max_len // 100)
+    ceiling = max_len - max_tokens - headroom
     contexts = sorted({min(c, ceiling) for c in default_contexts})
     contexts = [c for c in contexts if c >= 64]
 
@@ -348,22 +366,89 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
     context_note = ("tokenizers not installed; padding sized by char heuristic"
                     if tokenizer_path is None else
                     "token-accurate padding via model tokenizer")
+    if tokenizer_path is None:
+        # One probe request measures this engine's real chars-per-token; the
+        # 4.1 fallback silently mislabels every size for other tokenizers
+        # (mistral5 packs ~5.6: a "512K" run really prefills ~380K tokens).
+        padder, context_note = calibrate_char_padder(
+            padder,
+            lambda p, n, s: time_one(base_url, headers, model, p, n, 1, s,
+                                     timeout_s, False)["prompt_tokens"],
+            len(DEFAULT_INSTRUCTION), seed=seed_base)
 
-    # pool-capped plan: a level only runs at a context when the whole batch
-    # (level x (context + max_tokens) tokens of KV) fits the pool
-    plan = {c: [l for l in levels if l * (c + max_tokens) <= KV_POOL_TOKENS_APPROX]
+    print(f"\n--- model {model} ---")
+    print(f"padding  : {context_note}")
+
+    # The engine's elastic KV ceiling belongs to whichever model is loaded
+    # now, so force-load the target model and probe then. A startup-only
+    # probe once read muse-glimmer-1.5's "no ceiling" and planned a qwen4
+    # run against the 265K fallback, strangling its concurrency levels.
+    # The load-forcer's seed offset stays clear of the batch seeds
+    # (ci*10M + li*100K + b*1000) and the cache-probe seed (+5M).
+    pool_env = cfg("BENCH_KV_POOL_TOKENS")
+    pool = int(pool_env) if pool_env else KV_POOL_TOKENS_APPROX
+    slots = None
+    window = None
+    if not pool_env:
+        print("kv pool  : loading the model for the capacity probe ...",
+              flush=True)
+        try:
+            time_one(base_url, headers, model, padder, 64, 1,
+                     seed_base + 7_500_000, timeout_s, False)
+            ceiling, slots, window = engine_kv_capacity(base_url, headers,
+                                                        timeout_s)
+        except Exception as exc:  # noqa: BLE001 - a failed probe never sinks a run
+            slots = window = None
+            print(f"kv pool  : probe failed ({exc}); planning against the "
+                  f"~{pool // 1000}K-token fallback — set BENCH_KV_POOL_TOKENS "
+                  f"to override", flush=True)
+        else:
+            if ceiling:
+                pool = ceiling
+                print(f"kv pool  : engine-reported elastic KV ceiling "
+                      f"~{ceiling // 1000}K tokens"
+                      + (f" across {slots} serving slot(s)" if slots else ""),
+                      flush=True)
+            elif slots and window:
+                pool = slots * window
+                print(f"kv pool  : no elastic ceiling for {model}; {slots} "
+                      f"fixed slot(s) x ~{window // 1000}K window -> pool "
+                      f"~{pool // 1000}K tokens (levels above {slots} would "
+                      f"queue, so they are capped)", flush=True)
+            else:
+                slots = window = None
+                print(f"kv pool  : WARNING the engine reported no capacity "
+                      f"signals for {model} (no elastic ceiling, no "
+                      f"slots/window); planning against the ~{pool // 1000}K-"
+                      f"token fallback — concurrency will be under-planned. "
+                      f"Set BENCH_KV_POOL_TOKENS to override.", flush=True)
+
+    # Capacity-checked plan: a level runs at a context only when the engine
+    # could actually serve it — at most `slots` requests in parallel (more
+    # would queue, not run), each request's KV within the per-session
+    # window, and the whole batch inside the KV pool (elastic ceiling, or
+    # slots x window for fixed-slot models).
+    plan = {c: [l for l in levels
+                if (slots is None or l <= slots)
+                and (window is None or c + max_tokens <= window)
+                and l * (c + max_tokens) <= pool]
             for c in contexts}
 
     def fmt_ctx(c: int) -> str:
         return f"{c // 1024}K" if c >= 1024 and c % 1024 == 0 else str(c)
 
-    print(f"\n--- model {model} ---")
-    print(f"padding  : {context_note}")
+    def skip_reason(l: int, c: int) -> str:
+        if window is not None and c + max_tokens > window:
+            return f"beyond the {fmt_ctx(window)} per-session window"
+        if slots is not None and l > slots:
+            return f"only {slots} serving slot(s); level {l} would queue"
+        return f"batch of {l} x {fmt_ctx(c)} exceeds the ~{pool // 1000}K KV pool"
+
     for ctx in contexts:
         skipped = [l for l in levels if l not in plan[ctx]]
+        why = sorted({skip_reason(l, ctx) for l in skipped}) if skipped else []
         print(f"ctx {fmt_ctx(ctx):>6} : levels {plan[ctx]}"
-              + (f"  (skip {skipped}: beyond the "
-                 f"~{KV_POOL_TOKENS_APPROX // 1000}K KV pool)" if skipped else ""))
+              + (f"  (skip {skipped}: {'; '.join(why)})" if why else ""))
 
     def failed_summary(s: dict) -> bool:
         return s["failed"] == s["requests"] and s["requests"] > 0
@@ -394,7 +479,8 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
                         print(f"{tag} HTTP 404 from {base_url} — model gone or "
                               f"name wrong, skipping model. Detail: {exc}",
                               flush=True)
-                        return plan, contexts, combos, all_requests, thinking_off
+                        return plan, contexts, combos, all_requests, \
+                            thinking_off, [], pool, slots
                     for r in results:
                         r["model"] = model
                         r["level"] = lvl
@@ -452,7 +538,7 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
                     break
     except KeyboardInterrupt:
         print("\ninterrupted — writing partial results", flush=True)
-    return plan, contexts, combos, all_requests, thinking_off, probes
+    return plan, contexts, combos, all_requests, thinking_off, probes, pool, slots
 
 
 def is_invalid_record(r: dict) -> bool:
@@ -646,7 +732,17 @@ def fix_report(path: str, cfg) -> int:
 
     def padder_for(model: str):
         if model not in padders:
-            padders[model] = make_padder(cfg("BENCH_TOKENIZER") or detect_tokenizer(model))
+            tok = cfg("BENCH_TOKENIZER") or detect_tokenizer(model)
+            p = make_padder(tok)
+            if tok is None:
+                # same calibration as the main sweep, so re-fired records
+                # measure the context sizes they claim to
+                p, _ = calibrate_char_padder(
+                    p,
+                    lambda pp, n, s: time_one(base_url, headers, model, pp, n,
+                                              1, s, timeout_s, False)["prompt_tokens"],
+                    len(DEFAULT_INSTRUCTION))
+            padders[model] = p
             thinking[model] = True
         return padders[model]
 
@@ -842,18 +938,14 @@ def main():
                    else "bearer api-key" if api_key
                    else "keyless (no auth enforced)")
 
-    # KV pool: explicit override wins; else the engine-reported elastic
-    # ceiling (basalt); else the 265K fallback constant
+    # KV pool: an explicit BENCH_KV_POOL_TOKENS override is used as-is; else
+    # sweep_model() force-loads each model and probes its elastic ceiling —
+    # the ceiling belongs to whichever model is loaded now, so a startup
+    # probe here would read the previous model's, or none at all.
     global KV_POOL_TOKENS_APPROX
     pool_env = cfg("BENCH_KV_POOL_TOKENS")
     if pool_env:
         KV_POOL_TOKENS_APPROX = int(pool_env)
-    else:
-        ceiling = engine_kv_ceiling(base_url, headers, timeout_s)
-        if ceiling:
-            KV_POOL_TOKENS_APPROX = ceiling
-            print(f"kv pool  : engine-reported elastic KV ceiling "
-                  f"~{ceiling // 1000}K tokens", flush=True)
 
     raw_models = (args.model or cfg("BENCH_MODEL") or "").strip()
     if raw_models:
@@ -898,21 +990,21 @@ def main():
     any_plan = False
     try:
         for mi, model_rec in enumerate(models):
-            plan, ctxs, combos, requests, _thinking, probes = sweep_model(
-                model_rec, base_url, headers, cfg, levels, contexts, max_tokens,
-                warmup, runs, timeout_s, seed_base + mi * 1_000_000, safety,
-                cache_probe)
+            plan, ctxs, combos, requests, _thinking, probes, pool, slots = \
+                sweep_model(model_rec, base_url, headers, cfg, levels,
+                            contexts, max_tokens, warmup, runs, timeout_s,
+                            seed_base + mi * 1_000_000, safety, cache_probe)
             any_plan = any_plan or any(plan.values())
             per_model.append({"model": model_rec["id"], "plan": plan,
                               "contexts": ctxs, "combos": combos,
-                              "cache_probe": probes})
+                              "cache_probe": probes, "kv_pool": pool,
+                              "kv_slots": slots})
             all_requests.extend(requests)
     except KeyboardInterrupt:
         print("\ninterrupted — writing partial results", flush=True)
     if not any_plan:
-        sys.exit(f"no context x level combination fits the "
-                 f"~{KV_POOL_TOKENS_APPROX // 1000}K-token KV pool — lower "
-                 f"BENCH_CONTEXTS, BENCH_LEVELS, or BENCH_MAX_TOKENS")
+        sys.exit("no context x level combination fits the KV pool — lower "
+                 "BENCH_CONTEXTS, BENCH_LEVELS, or BENCH_MAX_TOKENS")
 
     gpu_after = gpu_snapshot()
 
@@ -945,6 +1037,8 @@ def main():
         "models_detail": [
             {
                 "model": pm["model"],
+                "kv_pool": pm.get("kv_pool"),
+                "kv_slots": pm.get("kv_slots"),
                 "contexts": [
                     {
                         "context": ctx,
@@ -1013,8 +1107,8 @@ def main():
     print(f"\nmedians over the timed batches ({runs} per context x level combo; "
           f"all requests of a batch fire simultaneously, unique padding per "
           f"request: cold prefill despite --enable-prefix-caching; levels are "
-          f"pool-capped per context so no batch exceeds the "
-          f"~{KV_POOL_TOKENS_APPROX // 1000}K-token KV pool)"
+          f"pool-capped per context against each model's own KV pool (probed "
+          f"after load, or BENCH_KV_POOL_TOKENS)"
           + (f"; {n_fail} failed request(s) excluded and recorded in the JSON"
              if n_fail else ""))
     if all_requests and all(r["error"] for r in all_requests):

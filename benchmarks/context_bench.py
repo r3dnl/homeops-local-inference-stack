@@ -136,7 +136,15 @@ def detect_tokenizer(model_id: str | None = None) -> str | None:
         if exact.is_file():
             return str(exact)
     cands = sorted(models.glob("*/tokenizer.json"))
-    return str(cands[0]) if cands else None
+    if cands:
+        # Honest about the mismatch: padding with another model's tokenizer
+        # works, but the engine re-encodes with its own vocabulary, so the
+        # real prompt drifts ~0.5% from the pad target.
+        print(f"warning: no tokenizer dir for {model_id}; padding with "
+              f"{cands[0].parent.name}'s tokenizer.json (expect ~0.5% "
+              f"token drift at the engine)")
+        return str(cands[0])
+    return None
 
 
 def fetch_models(base_url: str, headers: dict, timeout_s: float) -> list:
@@ -176,13 +184,17 @@ def discover_models(base_url: str, headers: dict, timeout_s: float,
     return found
 
 
-def make_padder(tokenizer_path: str | None):
+CHARS_PER_TOKEN = 4.1  # heuristic default: Qwen3-family tokenizer, English padding
+
+
+def make_padder(tokenizer_path: str | None, chars_per_token: float = CHARS_PER_TOKEN):
     """Return padder(n_tokens, seed) -> padding text.
 
     With a tokenizer: exactly n_tokens (rotating window over a tokenized
     corpus, so different seeds yield different token sequences). Without:
-    a character heuristic (~4.1 chars/token for this model) that the
-    server will correct via usage.prompt_tokens.
+    a character heuristic at `chars_per_token` chars/token — calibrate it
+    against the engine with calibrate_char_padder() before trusting the
+    context sizes.
     """
     if tokenizer_path:
         from tokenizers import Tokenizer
@@ -208,14 +220,47 @@ def make_padder(tokenizer_path: str | None):
         return padder
 
     def padder(n: int, seed: int) -> str:
-        # heuristic: ~4.1 chars per token for Qwen3 on English padding
-        chars = int(n * 4.1)
+        # heuristic: ~chars_per_token chars of English text per engine token
+        chars = int(n * chars_per_token)
         chunk = CORPUS * ((chars // len(CORPUS)) + 1)
         # rotate by seed so runs differ
         offset = (seed * 1331) % len(chunk)
         return (chunk[offset:] + chunk[:offset])[:chars]
 
     return padder
+
+
+def calibrate_char_padder(padder, fire, instr_len: int, probe_tokens: int = 65536,
+                          seed: int = 0):
+    """Rebuild a char-heuristic padder at the engine's measured density.
+
+    The fallback ratio (4.1 chars/token, Qwen3-tuned) mislabels every
+    context size for other tokenizers: mistral5 packs ~5.6, so a "512K"
+    run really prefills ~380K tokens (-27%, measured). `fire(padder, n,
+    seed)` sends one probe request through the suite's own sender and
+    returns the engine's prompt_tokens. Returns (padder, note); a failed
+    or implausible probe keeps the fallback padder and says so.
+    """
+    try:
+        pt = fire(padder, probe_tokens, seed)
+    except Exception:  # noqa: BLE001 - a probe never sinks a run
+        pt = None
+    fallback = (f"char heuristic {CHARS_PER_TOKEN} chars/token "
+                f"(density probe failed - sizes may be mislabeled)")
+    if not pt or pt <= 0:
+        return padder, fallback
+    # The probe content is the seed prefix + padded chars + instruction;
+    # the engine's count also carries ~60 template tokens, which biases
+    # the ratio slightly low — the safe direction (under-pad, never 400 at
+    # the window edge). 20 stands in for the "[bench seed N] " prefix.
+    chars = int(probe_tokens * CHARS_PER_TOKEN) + instr_len + 20
+    ratio = chars / pt
+    if not 1.0 < ratio < 20.0:
+        return padder, (f"char heuristic {CHARS_PER_TOKEN} chars/token "
+                        f"(density probe implausible: {ratio:.2f})")
+    return (make_padder(None, chars_per_token=ratio),
+            f"char heuristic calibrated to {ratio:.3f} chars/token "
+            f"(engine probe at {probe_tokens // 1024}K; fallback {CHARS_PER_TOKEN})")
 
 
 @dataclass
@@ -399,7 +444,10 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
     """
     model = model_rec["id"]
     max_len = model_rec.get("max_model_len") or MAX_MODEL_LEN
-    ceiling = max_len - max_tokens - safety
+    # See parallel_bench.sweep_model: ~1% of the window stays unclamped so
+    # padding drift (foreign tokenizer, char heuristic) never 400s at scale.
+    headroom = max(safety, max_len // 100)
+    ceiling = max_len - max_tokens - headroom
     sizes = sorted(set(min(s, ceiling) for s in default_sizes))
     sizes = [s for s in sizes if s >= 256]
     if not sizes:
@@ -411,6 +459,12 @@ def sweep_model(model_rec: dict, base_url: str, headers: dict, cfg,
     sizes_note = ("tokenizers not installed; padding sized by char heuristic"
                   if tokenizer_path is None else
                   "token-accurate padding via model tokenizer")
+    if tokenizer_path is None:
+        padder, sizes_note = calibrate_char_padder(
+            padder,
+            lambda p, n, s: run_once(base_url, headers, model, p, n, s, 1,
+                                     timeout_s)["prompt_tokens"],
+            len(INSTRUCTION), seed=seed_base)
 
     def fmt_size(t: int) -> str:
         return f"{t // 1024}K" if t >= 1024 else str(t)

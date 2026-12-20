@@ -17,7 +17,9 @@ RUN pip install --no-cache-dir \
     fastapi \
     "uvicorn[standard]" \
     httpx \
-    tokenizers
+    "tokenizers<1.0"
+    # ponytail: tokenizers 1.0 dropped Tokenizer.encode/decode; unpin once
+    # context_bench.make_padder is adapted to the 1.0 API.
 
 # The suite (executed via subprocess) and the headless control API.
 # results/ is bind-mounted over by compose (shared with host-side runs);
