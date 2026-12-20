@@ -73,6 +73,14 @@ basalt_pack() {
     gemma-4-26b-a4b)    echo "jesdga/Gemma-4-Basalt Gemma-4-26B-A4B-it-NVFP4-F8.basalt gemma-4-26b-a4b fp8" ;;
     qwen3.8-flash-next) echo "jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt qwen3.8-flash-next int8 ssd" ;;
     hy4-flash)          echo "florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt Hy4-flash-Hybrid-25L-Q4_K-16L-Q3_K.basalt hy4-flash fp8 ssd ngram" ;;
+    # 'local' flag = no prebuilt pack on HF; build it once from Mistral's
+    # checkpoint with the engine checkout's converter (mistral5 is native
+    # since v0.9.0 — the checkout must be v0.9.0 or newer, pinned: v0.10.0;
+    # PR #3023's m5n branch is closed unmerged):
+    #   hf download mistralai/NemoChonk-Nano-95B-A7B-Preview --local-dir ./Mistral-5-Nano-Preview
+    #   python3 tools/convert/convert.py --checkpoint ./Mistral-5-Nano-Preview \
+    #     --out "${MODEL_DIR}/Mistral-5-Nano-Preview-MXFP4.basalt" --workers 16
+    mistral5)           echo "mistralai/NemoChonk-Nano-95B-A7B-Preview Mistral-5-Nano-Preview-MXFP4.basalt mistral5 fp8 local" ;;
     *) return 1 ;;
   esac
 }
@@ -188,7 +196,7 @@ if [ -n "${BASALT_MODELS}" ]; then
   ENTRIES=()
   for bid in ${BASALT_MODELS}; do
     spec="$(basalt_pack "${bid}")" || {
-      echo "BASALT_MODELS: unknown id '${bid}' — known: qwen3.8-27b qwen4-35b-a3b inkling-2-mini qwen3.6-35b-a3b gemma-4-26b-a4b qwen3.8-flash-next hy4-flash (sizes/RAM needs: .env.example)" >&2
+      echo "BASALT_MODELS: unknown id '${bid}' — known: qwen3.8-27b qwen4-35b-a3b inkling-2-mini qwen3.6-35b-a3b gemma-4-26b-a4b qwen3.8-flash-next hy4-flash mistral5 (sizes/RAM needs: .env.example)" >&2
       exit 1
     }
     # shellcheck disable=SC2086  # word-split the fixed 4-5 field table row
@@ -208,25 +216,50 @@ if [ -n "${BASALT_MODELS}" ]; then
       bdir="${MODEL_DIR}/ngram"; bsub="ngram/"
       mountpoint -q "${bdir}" || echo "WARN: ${bdir} is not a mountpoint — ${bid}'s n-gram table will pay ~32x read amplification on the 128K/lz4 dataset. Create it with: sudo zfs create -o recordsize=8K -o compression=off -o primarycache=metadata <pool>/basalt-ngram && sudo zfs set mountpoint=${bdir} <pool>/basalt-ngram && sudo chown $USER ${bdir}" >&2
     ;; esac
-    echo "About to download the Basalt pack ${bpack} from ${brepo}:"
-    echo "hf download ${brepo} ${bpack} --local-dir ${bdir}"
-    HF_XET_HIGH_PERFORMANCE=1 hf download \
-      "${brepo}" \
-      "${bpack}" \
-      --local-dir "${bdir}"
+    case "${bflags}" in
+      *" local "*)
+        # locally converted pack: setup.sh only wires the config, never downloads
+        [ -f "${bdir}/${bpack}" ] || {
+          echo "${bid}: pack ${bpack} not found in ${bdir} — convert it first (commands in the basalt_pack() comment above)" >&2
+          exit 1
+        }
+        echo "Using the locally converted pack ${bdir}/${bpack} (no download)."
+        ;;
+      *)
+        echo "About to download the Basalt pack ${bpack} from ${brepo}:"
+        echo "hf download ${brepo} ${bpack} --local-dir ${bdir}"
+        HF_XET_HIGH_PERFORMANCE=1 hf download \
+          "${brepo}" \
+          "${bpack}" \
+          --local-dir "${bdir}"
+        ;;
+    esac
     tail=""
     case "${bflags}" in *" ssd "*) tail=", \"stall-seconds\": 120" ;; esac
-    ENTRIES+=("{\"model\": \"/models/${bsub}${bpack}\", \"alias\": \"${bal}\", \"kv\": \"${bkv}\"${tail}}")
+    # Per-model tuned extras beyond the table fields (keys models.md allows
+    # per entry): the 8-lane pool on the four packs that run it — mistral5
+    # carries none — the long-context profiles with their YaRN keys (qwen4
+    # 1M, flash-next 512K), and mistral5's native 1M ceiling (no YaRN —
+    # 1,048,576 is max_position_embeddings) with vision off.
+    case "${bid}" in
+      qwen4-35b-a3b)      bextra=', "max-running": 8, "max-context": 1048576, "rope-scaling": "yarn", "rope-scale": 4' ;;
+      qwen3.8-27b)        bextra=', "max-running": 8' ;;
+      qwen3.8-flash-next) bextra=', "max-running": 8, "max-context": 524288, "rope-scaling": "yarn", "rope-scale": 2' ;;
+      inkling-2-mini)     bextra=', "max-running": 8' ;;
+      mistral5)           bextra=', "vision": "off", "max-context": 1048576' ;;
+      *)                  bextra='' ;;
+    esac
+    ENTRIES+=("{\"model\": \"/models/${bsub}${bpack}\", \"alias\": \"${bal}\", \"kv\": \"${bkv}\"${tail}${bextra}}")
   done
   mkdir -p "${BASALT_DATA_DIR}"
-  # Engine-level block only carries flags EVERY model has (a flag a model
+  # Engine-level block only carries values EVERY model has (a flag a model
   # lacks is left out for it with a start-line note; a VALUE a model
-  # refuses would stop the server, which is why kv stays per entry).
-  # max-context 262144 = the stack's full-context profile; max-running 8 =
-  # the shared lane pool (NInfer's C=8 parity); ram-reserve-mib 8192 keeps
-  # the desktop-host reserve (the infernix lesson — do not cut); vision
-  # dynamic = image/video on the packs that ship a vision encoder, left
-  # out for the others by the router itself.
+  # refuses would stop the server — the reason kv stays per entry and
+  # max-running lives in the per-model extras above). max-context 262144
+  # = the baseline profile, entries override it upward; ram-reserve-mib
+  # 8192 keeps the desktop-host reserve (the infernix lesson — do not
+  # cut); vision dynamic = image/video on the packs that ship a vision
+  # encoder, left out for the others by the router itself.
   {
     printf '{\n  "version": 2,\n'
     # conversation-cache-disk-mib: conversations of >= 8192 tokens are written to
@@ -234,7 +267,12 @@ if [ -n "${BASALT_MODELS}" ]; then
     # them back instead of re-prefilling. Without it the router's one-model-in-VRAM
     # design punishes multi-model use. Budget lands under BASALT_DATA_DIR (the
     # /data bind mount) on NVMe; the 4 GiB-free floor and LRU cap are the engine's.
-    printf '  "engine": { "max-context": 262144, "max-running": 8, "ram-reserve-mib": 8192, "vision": "dynamic", "conversation-cache-disk-mib": 20480 },\n'
+    printf '  "engine": { "max-context": 262144, "ram-reserve-mib": 8192, "vision": "dynamic", "conversation-cache-disk-mib": 20480 },\n'
+    # server.model-cache-mib: parks a swapped-out model's state in RAM (up
+    # to this many MiB over all parked models, LRU out first) so switching
+    # back is a RAM copy, not an SSD load; covers the small packs —
+    # mistral5's ~48 GiB expert state never fits and a swap reloads it.
+    printf '  "server": { "model-cache-mib": 20480 },\n'
     printf '  "models": [\n'
     bfirst=1
     for entry in "${ENTRIES[@]}"; do
@@ -244,7 +282,7 @@ if [ -n "${BASALT_MODELS}" ]; then
     printf '\n  ]\n}\n'
   } > "${BASALT_DATA_DIR}/basalt_config.json"
   echo "Wrote ${BASALT_DATA_DIR}/basalt_config.json (models: ${BASALT_MODELS})"
-  echo "Router note: one model in VRAM at a time — the request's model field loads it on demand; a swap evicts the previous model, but conversations >= 8K tokens survive via the disk conversation cache (20 GiB budget under ./basalt)."
+  echo "Router note: one model in VRAM at a time — the request's model field loads it on demand; a swap evicts the previous model, but conversations >= 8K tokens survive via the disk conversation cache (20 GiB budget under ${BASALT_DATA_DIR})."
 fi
 
 # Deactivate the virtual environment

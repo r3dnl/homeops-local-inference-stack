@@ -219,9 +219,12 @@ services:
   # model is resident in VRAM — the others load lazily on first request
   # and are evicted on a swap. OpenAI + Anthropic APIs on the same host
   # port 8020, plus /health and /metrics (the NInfer engine has neither).
-  # Build from a PINNED tag: basalt releases weekly with deliberate
-  # breaking flag renames —
-  #   git -C ~/repos/basalt checkout v0.7.2   # then: docker compose up -d --build
+  # Build from a PINNED checkout: basalt releases weekly with deliberate
+  # breaking flag renames. mistral5 is native since v0.9.0 —
+  #   git -C ~/repos/basalt checkout v0.10.0  # then: docker compose up -d --build
+  # The image runs the server as uid 1000 (since e2295fba4, post-v0.7.2):
+  # basalt/ (the /data mount) must be owned by 1000:1000 or the inference
+  # engine dies at boot writing .cache logs while the web GUI still serves.
   basalt:
     profiles: ["basalt"]
     build:
