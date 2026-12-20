@@ -169,9 +169,9 @@ tbody tr.sel td { background: rgba(255, 122, 61, .06); }
   padding: 5px 9px; font: 400 11.5px/1.4 var(--font-mono); color: var(--fg-2); }
 .cmp-toolbar label { display: flex; align-items: baseline; gap: 8px;
   font: 500 11px/1.4 var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--fg-2); }
-.cmp-toolbar select, .cmp-side select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
+.cmp-toolbar select, .cmp-side select, .cmp-filters select { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; text-transform: none;
   padding: 6px 8px; font: 400 12.5px/1.4 var(--font-mono); color: var(--fg); text-transform: none; letter-spacing: 0; }
-.cmp-toolbar select:focus, .cmp-side select:focus { outline: none; border-color: var(--accent-line); }
+.cmp-toolbar select:focus, .cmp-side select:focus, .cmp-filters select:focus { outline: none; border-color: var(--accent-line); }
 .btn.sm { padding: 5px 12px; font-size: 12px; }
 .cmp-chart svg { width: 100%; height: auto; display: block; }
 .cmp-chart .tick { fill: #E6EBF0; font: 400 11px/1 var(--font-mono); }
