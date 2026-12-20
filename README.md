@@ -46,10 +46,10 @@ a time (one GPU). Future engines are tracked in `WATCHPLAN.md`.
 
 ## PolyStrata handover (DeepSeek V4 Flash / GLM 5.3 Flash)
 
-`./switch.sh polystrata [model]` is the third mode — a host process, not a
+`./switch.sh polystrata [model]` is the other mode — a host process, not a
 compose service. It tears the compose stack down, raises the ZFS ARC
 (PolyStrata streams its GGUF experts through the ARC as its page cache;
-the Qwen engines must not boot against a fat ARC — switching back resets it
+basalt must not serve against a fat ARC — switching back resets it
 automatically), and runs PolyStrata's `run-<model>.sh`. `[model]` is a
 regex against `run-*.sh`, newest first: `glm` → GLM 5.3 Flash, `dsv4` →
 DeepSeek V4 Flash. Keep that terminal attached — closing it stops the
@@ -71,9 +71,9 @@ launches).
   `BASALT_BUILD_DIR` at it with an absolute path in `.env` (unset, compose
   falls back to the sibling checkout `../basalt`).
   Basalt releases weekly with deliberate breaking flag renames — build from
-  a pinned tag: `git -C ~/repos/basalt checkout v0.7.2`
-- ~20 GB disk for `./models/` (27B), plus the `.basalt` packs you select
-  with `BASALT_MODELS` (~70 GB for the shipped three-model default)
+  a pinned tag: `git -C ~/repos/basalt checkout v0.10.0`
+- Disk for the `.basalt` packs `BASALT_MODELS` selects plus the tokenizer
+  dir under `./models/` (per-pack sizes: `.env.example`)
 
 ## First run
 
@@ -95,50 +95,14 @@ curl -s http://localhost:8020/v1/models | head   # add -H "Authorization: Bearer
 ## Switching engines
 
 ```sh
-./switch.sh basalt         # the Basalt router (multi-model, see below)
+./switch.sh basalt         # the Basalt router (multi-model)
 ./switch.sh polystrata glm # hand the box to PolyStrata (GLM 5.3 Flash; dsv4 for DeepSeek)
 ```
 
-`switch.sh` flips `COMPOSE_PROFILES` in `.env` (the single source of truth),
-runs `docker compose down --remove-orphans`, removes containers the profile
-change strands (they would keep holding port 8020 + the GPU), brings the
-stack up (building only if the image was never built), and polls
-`/v1/models` until the engine answers.
-
-### Basalt is a router, not a single-model engine
-
-One `basalt` server holds a config (`basalt/basalt_config.json`, generated
-by `setup.sh` from the `BASALT_MODELS` selection) listing several `.basalt`
-packs. Exactly **one model is resident in VRAM**: the request's `model`
-field (an alias like `qwen3.8-27b` or `qwen4-35b-a3b`) loads its pack on
-first use and a swap evicts the previous model — conversations of at
-least 8192 tokens survive that: the generated config gives the engine a
-20 GiB disk conversation cache (written to the engine data dir, default
-`./basalt/`), so a
-returning session reads its state back instead of re-prefilling.
-`/v1/models` lists the load states; the router itself answers within
-seconds of container start, and `switch.sh` fires a best-effort
-background `POST /v1/load` for the first configured pack — an unwarmed
-model simply loads on the request that first names it. Clients keep the
-same port + key as the other
-engines; basalt additionally speaks the Anthropic API and exposes
-`/health` + `/metrics`.
-
-The two packs with an embedded n-gram lookup table (`qwen4-35b-a3b`,
-`hy4-flash`) are stored by `setup.sh` under `$MODEL_DIR/ngram/`: give that
-directory a dataset tuned for 4 KiB reads (`recordsize=8K
-compression=off primarycache=metadata`, commands in the env template) or
-the table lookups pay ~32x read amplification on the regular 128K/lz4
-pool — `setup.sh` warns if it is not a mountpoint.
-
-All model files (`MODEL_DIR`: packs, artifacts, tokenizer dir) and
-basalt's writable engine dir (`BASALT_DATA_DIR`: generated config, engine
-logs, expert disk tier, conversation cache — it grows) default to the
-repo directory; both can point anywhere. On this deck they live on the
-NVMe AI-models pool — the actively-used tier (`data-zfs` is a
-USB-attached SSD for cold storage only): `MODEL_DIR=/mnt/zdata/ai-models/stack`,
-`BASALT_DATA_DIR=/mnt/zdata/ai-models/stack-runtime`, with
-`zfsdata/data/ai-models/basalt-ngram` mounted at `$MODEL_DIR/ngram`.
+How `switch.sh` works internally (profile flip, teardown, build-if-missing,
+smoke test) is documented in the script itself; the engine's router
+behaviour, pack sizes and storage placement live in the commented
+`.env.example`.
 
 **Watch it live:** `http://localhost:8020/` serves basalt's own stats
 page — per-second decode/prefill charts, the expert placement map (which
@@ -162,28 +126,14 @@ benchmarks and renders the result metrics, and proxies the API paths to the
 backend on the same origin.
 
 Bench config lives in `benchmarks/.env` (copy `benchmarks/.env.example`;
-gitignored) — engine credential, run defaults, the API access key, the
-slider cap and the workload watermark. The root `.env` feeds the engines
-only. With `BENCH_ACCESS_KEY` set, the API requires that bearer /
-`x-api-key` (enter it in the GUI's API-key form); empty = open (trusted
-LAN). It is independent of the engine key — rotating the engine key does
-not lock you out of the bench API.
+gitignored — every key is commented there). The root `.env` feeds the
+engines only.
 
 Every run is one concurrency grid: `parallel_bench.py` (the service's
-runner) sweeps levels x contexts with warm-up + timed batches per combo and
+runner) sweeps levels × contexts with warm-up + timed batches per combo and
 an optional prefix-cache probe (cold vs. warm TTFT at concurrency 1). The
-GUI's Run tab exposes the same knobs — dual-handle concurrency slider,
-context checkboxes (2^10–2^20), runs slider, warm-up / cache-probe
-toggles, freeform tags — plus a topology section (hostname / OS / GPU /
-engine chips, model multi-select) injected as run tags, and a
-projected-workload counter that warns above `BENCH_WORKLOAD_WATERMARK`
-(Start stays possible). The Results tab lists past runs with tag-parsed
-columns; clicking a row expands the per-model metric tables. The Compare
-tab shows stored runs as a selection table (rerun groups merged into one
-"combined" row, filterable by date range and model, plus warm-up and
-cache-probe) and charts any metric over concurrency or context size, grouped by
-model × engine, run, or model — plus a "what was measured" summary and
-the cold-vs-warm TTFT probe table for the selected runs.
+GUI (Run / Results / Compare tabs) exposes the same knobs, tags each run
+with the host topology, and charts stored runs by metric.
 
 ```sh
 curl -s 127.0.0.1:8040/status                       # idle/active + last run

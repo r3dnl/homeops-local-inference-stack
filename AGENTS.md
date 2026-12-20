@@ -20,9 +20,11 @@ them in the repo bloats every pull and every snapshot.
 - Actively served models stay on the internal NVMe pool (`zfsdata`, mounted at
   `/mnt/zdata`). `data-zfs` (USB-attached 8 TB SSD shuttle) is **cold storage
   only** — archives and `zfs send` payloads, never the serving path.
-- Engine build pin: `~/repos/basalt` is checked out to the tag pinned in
-  `docs/CONFIG.md` (basalt ships weekly with deliberate breaking flag renames).
+- Engine build pin: `~/repos/basalt` is checked out to the pinned tag noted
+  in `setup.sh` / `docker-compose.yml` (basalt ships weekly with deliberate
+  breaking flag renames).
   Keep `.env` lines bare — compose folds an inline `#` note into the value.
 
-Full volume setup (creation commands, properties, capacity) and every `.env`
-key: **docs/CONFIG.md**.
+Full volume setup (creation commands, properties): **docs/CONFIG.md**.
+Every `.env` key: the commented templates **`.env.example`** and
+**`benchmarks/.env.example`**.
